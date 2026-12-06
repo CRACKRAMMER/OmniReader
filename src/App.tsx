@@ -1,5 +1,4 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
-import { LinuxDesktopChrome } from './components/ui/LinuxDesktopChrome.tsx';
 import { ToastViewport } from './components/ui/Toast.tsx';
 import { AppShell } from './components/workspace/AppShell.tsx';
 import { BookDetailDrawer } from './components/workspace/BookDetailDrawer.tsx';
@@ -12,6 +11,7 @@ import { ShelfView } from './components/workspace/ShelfView.tsx';
 import { StatsView } from './components/workspace/StatsView.tsx';
 import { completeWebGoogleDriveCallbackIfPresent } from './providers/cloud/cloudSyncManager.ts';
 import { providerRegistry } from './providers/registry.ts';
+import { isAndroidRuntime, isTauriRuntime } from './providers/runtime.ts';
 import { useStore } from './stores/createStore.ts';
 import {
     computeUnifiedBooks,
@@ -205,64 +205,75 @@ export function App() {
         return unifiedBooks.find(b => b.id === activeBookId)?.title ?? null;
     }, [activeBookId, unifiedBooks]);
 
-    return (
-        <div className="h-full flex flex-col overflow-hidden">
-            {fontFaceCss ? <style id="or-imported-fonts">{fontFaceCss}</style> : null}
-            <LinuxDesktopChrome bookTitle={activeBookTitle} />
+    useEffect(() => {
+        const nextTitle = activeBookTitle ? `${activeBookTitle} — OmniReader` : 'OmniReader';
+        document.title = nextTitle;
+        if (!isTauriRuntime() || isAndroidRuntime()) return;
+        let cancelled = false;
+        void import('@tauri-apps/api/window')
+            .then(({ getCurrentWindow }) => {
+                if (cancelled) return;
+                return getCurrentWindow().setTitle(nextTitle);
+            })
+            .catch(() => {
+                // Ignore window title sync errors on unsupported environments.
+            });
+        return () => {
+            cancelled = true;
+        };
+    }, [activeBookTitle]);
 
-            <div
-                className={`flex-1 min-h-0 relative ${
-                    activeBookId ? 'overflow-hidden' : 'overflow-y-auto'
-                }`}
-            >
-                {activeBookId ? (
-                    <Suspense
-                        fallback={
-                            <div className="h-full flex items-center justify-center bg-[var(--bg-canvas)] text-sm text-[var(--text-muted)]">
-                                …
-                            </div>
-                        }
-                    >
-                        <ReaderWorkspace />
-                    </Suspense>
-                ) : (
-                    <AppShell
-                        onOpenSettings={() => openSettings('general')}
-                        onOpenCollectionModal={handleOpenCollectionModal}
-                        importOpen={importOpen}
-                        setImportOpen={handleSetImportOpen}
-                        importPreset={importPreset}
-                    >
-                        {lib.activeTab === 'desk' ? (
-                            <DeskView
-                                onOpenBook={handleOpenBook}
-                                onOpenDetail={handleOpenDetail}
-                                onOpenImport={() => openImport()}
-                                onOpenSettings={() => openSettings('sources')}
-                                onSwitchTab={setActiveWorkspaceTab}
-                            />
-                        ) : lib.activeTab === 'shelf' ? (
-                            <ShelfView
-                                onOpenBook={handleOpenBook}
-                                onOpenDetail={handleOpenDetail}
-                                onOpenImport={() => openImport()}
-                                onOpenCollectionModal={handleOpenCollectionModal}
-                            />
-                        ) : lib.activeTab === 'library' ? (
-                            <LibraryCatalogView
-                                onOpenBook={handleOpenBook}
-                                onOpenDetail={handleOpenDetail}
-                                onOpenSettings={() => openSettings('sources')}
-                                onOpenImport={openImport}
-                            />
-                        ) : lib.activeTab === 'notes' ? (
-                            <NotesHubView />
-                        ) : (
-                            <StatsView onOpenBook={handleOpenBook} />
-                        )}
-                    </AppShell>
-                )}
-            </div>
+    return (
+        <>
+            {fontFaceCss ? <style id="or-imported-fonts">{fontFaceCss}</style> : null}
+
+            {activeBookId ? (
+                <Suspense
+                    fallback={
+                        <div className="h-full flex items-center justify-center bg-[var(--bg-canvas)] text-sm text-[var(--text-muted)]">
+                            …
+                        </div>
+                    }
+                >
+                    <ReaderWorkspace />
+                </Suspense>
+            ) : (
+                <AppShell
+                    onOpenSettings={() => openSettings('general')}
+                    onOpenCollectionModal={handleOpenCollectionModal}
+                    importOpen={importOpen}
+                    setImportOpen={handleSetImportOpen}
+                    importPreset={importPreset}
+                >
+                    {lib.activeTab === 'desk' ? (
+                        <DeskView
+                            onOpenBook={handleOpenBook}
+                            onOpenDetail={handleOpenDetail}
+                            onOpenImport={() => openImport()}
+                            onOpenSettings={() => openSettings('sources')}
+                            onSwitchTab={setActiveWorkspaceTab}
+                        />
+                    ) : lib.activeTab === 'shelf' ? (
+                        <ShelfView
+                            onOpenBook={handleOpenBook}
+                            onOpenDetail={handleOpenDetail}
+                            onOpenImport={() => openImport()}
+                            onOpenCollectionModal={handleOpenCollectionModal}
+                        />
+                    ) : lib.activeTab === 'library' ? (
+                        <LibraryCatalogView
+                            onOpenBook={handleOpenBook}
+                            onOpenDetail={handleOpenDetail}
+                            onOpenSettings={() => openSettings('sources')}
+                            onOpenImport={openImport}
+                        />
+                    ) : lib.activeTab === 'notes' ? (
+                        <NotesHubView />
+                    ) : (
+                        <StatsView onOpenBook={handleOpenBook} />
+                    )}
+                </AppShell>
+            )}
 
             <BookDetailDrawer
                 book={detailBook}
@@ -289,7 +300,7 @@ export function App() {
             />
 
             <ToastViewport />
-        </div>
+        </>
     );
 }
 

@@ -6,11 +6,6 @@ const dictionaries = {
     'zh-CN': {
         'app.brand': 'OmniReader',
         'app.subtitle': '温润纸感书房',
-        'window.controls': '窗口控制',
-        'window.minimize': '最小化',
-        'window.maximize': '最大化',
-        'window.restore': '还原窗口',
-        'window.close': '关闭窗口',
         'nav.desk': '书桌',
         'nav.shelf': '书架',
         'nav.library': '书库',
@@ -543,11 +538,6 @@ const dictionaries = {
     en: {
         'app.brand': 'OmniReader',
         'app.subtitle': 'Warm Paper Study',
-        'window.controls': 'Window controls',
-        'window.minimize': 'Minimize',
-        'window.maximize': 'Maximize',
-        'window.restore': 'Restore window',
-        'window.close': 'Close window',
         'nav.desk': 'Desk',
         'nav.shelf': 'Shelf',
         'nav.library': 'Library',

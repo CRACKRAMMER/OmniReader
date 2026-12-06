@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 pkgname=omnireader
 pkgver=2.1.0
-pkgrel=3
+pkgrel=4
 pkgdesc='Local-first Warm Paper Study cross-platform e-book reader (TXT, Markdown, EPUB, PDF)'
 arch=('x86_64' 'aarch64')
 url='https://github.com/CRACKRAMMER/OmniReader'
@@ -24,6 +24,7 @@ makedepends=(
   'rust'
 )
 optdepends=(
+  'xdg-desktop-portal: native file dialogs on KDE Plasma and GNOME'
   'libappindicator-gtk3: optional tray icon integration on desktop environments'
 )
 conflicts=('omnireader-git' 'omnireader-bin')

@@ -282,9 +282,9 @@ export function AppShell({
     ];
 
     return (
-        <div className="min-h-full flex flex-col md:flex-row bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+        <div className="min-h-screen flex flex-col md:flex-row bg-[var(--bg-canvas)] text-[var(--text-primary)]">
             {/* Desktop Left Rail */}
-            <aside className="hidden md:flex md:w-64 md:shrink-0 md:flex-col md:sticky md:top-0 md:h-[calc(100vh-var(--desktop-titlebar-h,0px))] bg-[var(--bg-surface)] border-r border-[var(--border-subtle)] p-4 justify-between">
+            <aside className="hidden md:flex md:w-64 md:shrink-0 md:flex-col md:sticky md:top-0 md:h-screen bg-[var(--bg-surface)] border-r border-[var(--border-subtle)] p-4 justify-between">
                 <div className="flex flex-col gap-5 overflow-y-auto pr-0.5">
                     <div className="flex items-center justify-between gap-2 px-1">
                         <div className="flex items-center gap-2.5 min-w-0">

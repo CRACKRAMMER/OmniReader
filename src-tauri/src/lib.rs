@@ -67,13 +67,6 @@ pub fn run() {
             app.manage(credentials::CredentialsStore::new(directory)?);
             app.manage(oauth_loopback::OAuthLoopbackState::default());
 
-            // On Linux desktops (KDE Plasma, GNOME, etc.), use OmniReader's unified
-            // borderless warm-paper window chrome instead of GTK3's GNOME-only CSD bar.
-            #[cfg(target_os = "linux")]
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.set_decorations(false);
-            }
-
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
