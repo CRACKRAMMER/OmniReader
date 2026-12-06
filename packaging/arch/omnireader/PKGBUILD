@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 pkgname=omnireader
 pkgver=2.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc='Local-first Warm Paper Study cross-platform e-book reader (TXT, Markdown, EPUB, PDF)'
 arch=('x86_64' 'aarch64')
 url='https://github.com/CRACKRAMMER/OmniReader'
@@ -43,7 +43,11 @@ build() {
   cd "$srcdir/OmniReader-${pkgver}"
   export CARGO_TARGET_DIR="$srcdir/target"
   npm run build
-  cargo build --release --locked --frozen --manifest-path src-tauri/Cargo.toml --bin omnireader
+  cargo build --release --locked --frozen --manifest-path src-tauri/Cargo.toml --bin omnireader --features tauri/custom-protocol
+  if ! grep -qa '/manifest.webmanifest' "$srcdir/target/release/omnireader"; then
+    echo "ERROR: frontend dist assets were not embedded into omnireader binary!" >&2
+    exit 1
+  fi
 }
 
 package() {
