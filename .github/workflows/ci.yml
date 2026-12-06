@@ -1,0 +1,72 @@
+name: OmniReader CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: omnireader-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-and-e2e:
+    name: Lint, Audit, Unit Tests, Rust Checks & Mock OBLP E2E
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Tauri dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libxdo-dev \
+            libssl-dev
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install Node dependencies & security audit
+        run: |
+          npm ci
+          npm audit --omit=dev --audit-level=high
+
+      - name: Frontend lint, unit tests & production build
+        run: |
+          npm run lint
+          npm test
+          npm run build
+          test -f dist/index.html
+          test -f dist/_headers
+          test -f dist/sw.js
+
+      - name: Rust format, clippy, lib tests & Android target check
+        run: |
+          cargo fmt --manifest-path src-tauri/Cargo.toml --check
+          cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path src-tauri/Cargo.toml --lib
+          cargo check --manifest-path src-tauri/Cargo.toml --target aarch64-linux-android --lib
+
+      - name: Install Playwright Chromium & Run Offline + Mock OBLP E2E
+        run: |
+          npx playwright install --with-deps chromium
+          node tests/mockOblpAcceptance.mjs

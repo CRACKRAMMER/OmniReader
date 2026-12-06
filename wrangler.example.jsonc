@@ -1,0 +1,12 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "omnireader",
+  "compatibility_date": "2026-03-01",
+  "assets": {
+    "directory": "./dist",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "single-page-application"
+  }
+  // Copy to `wrangler.jsonc` (gitignored) and optionally add your custom domain:
+  // "routes": [{ "pattern": "read.example.com", "custom_domain": true }]
+}

@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=OmniReader
+GenericName=E-Book Reader
+GenericName[zh_CN]=电子书阅读器
+Comment=Local-first Warm Paper Study cross-platform e-book reader for TXT, Markdown, EPUB and PDF
+Comment[zh_CN]=本地优先、温润纸感书房风格的跨平台电子书阅读器（支持 TXT / Markdown / EPUB / PDF）
+Exec=omnireader %U
+Icon=com.crackrammer.omnireader
+Terminal=false
+Categories=Office;Viewer;Education;
+Keywords=ebook;reader;epub;pdf;markdown;txt;library;
+Keywords[zh_CN]=电子书;阅读器;书库;epub;pdf;txt;markdown;
+MimeType=application/epub+zip;application/pdf;text/markdown;text/plain;x-scheme-handler/omnireader;
+StartupNotify=true
+StartupWMClass=omnireader

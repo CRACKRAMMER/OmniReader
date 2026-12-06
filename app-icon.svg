@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" style="stop-color:#7c3aed"/>
+      <stop offset="100%" style="stop-color:#4f46e5"/>
+    </linearGradient>
+    <linearGradient id="page" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" style="stop-color:#ffffff"/>
+      <stop offset="100%" style="stop-color:#e0e0ff"/>
+    </linearGradient>
+  </defs>
+  <!-- Background -->
+  <rect width="1024" height="1024" rx="180" fill="url(#bg)"/>
+  <!-- Book base -->
+  <path d="M512 280 L280 340 L280 760 L512 700 L744 760 L744 340 Z" fill="url(#page)" opacity="0.95"/>
+  <!-- Book spine -->
+  <line x1="512" y1="280" x2="512" y2="700" stroke="#7c3aed" stroke-width="4" opacity="0.3"/>
+  <!-- Left page lines -->
+  <line x1="330" y1="420" x2="480" y2="395" stroke="#a78bfa" stroke-width="8" stroke-linecap="round" opacity="0.4"/>
+  <line x1="330" y1="480" x2="480" y2="455" stroke="#a78bfa" stroke-width="8" stroke-linecap="round" opacity="0.3"/>
+  <line x1="330" y1="540" x2="480" y2="515" stroke="#a78bfa" stroke-width="8" stroke-linecap="round" opacity="0.4"/>
+  <line x1="330" y1="600" x2="460" y2="580" stroke="#a78bfa" stroke-width="8" stroke-linecap="round" opacity="0.3"/>
+  <!-- Right page lines -->
+  <line x1="544" y1="395" x2="694" y2="420" stroke="#a78bfa" stroke-width="8" stroke-linecap="round" opacity="0.4"/>
+  <line x1="544" y1="455" x2="694" y2="480" stroke="#a78bfa" stroke-width="8" stroke-linecap="round" opacity="0.3"/>
+  <line x1="544" y1="515" x2="694" y2="540" stroke="#a78bfa" stroke-width="8" stroke-linecap="round" opacity="0.4"/>
+  <line x1="544" y1="580" x2="674" y2="600" stroke="#a78bfa" stroke-width="8" stroke-linecap="round" opacity="0.3"/>
+</svg>

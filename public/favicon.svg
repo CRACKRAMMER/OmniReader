@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <radialGradient id="or-bg" cx="50%" cy="40%" r="72%">
+      <stop offset="0%" stop-color="#356656"/>
+      <stop offset="55%" stop-color="#295144"/>
+      <stop offset="100%" stop-color="#1c382f"/>
+    </radialGradient>
+    <linearGradient id="or-page-l" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f3ecde"/>
+      <stop offset="40%" stop-color="#fbf8f1"/>
+      <stop offset="100%" stop-color="#f2eadb"/>
+    </linearGradient>
+    <linearGradient id="or-page-r" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ede4d3"/>
+      <stop offset="60%" stop-color="#fbf8f1"/>
+      <stop offset="100%" stop-color="#f0e8d8"/>
+    </linearGradient>
+    <linearGradient id="or-gold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f0bc42"/>
+      <stop offset="55%" stop-color="#d99b1e"/>
+      <stop offset="100%" stop-color="#ad720f"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="14" fill="url(#or-bg)"/>
+  <!-- Outer hardcover jacket with fine gold edge -->
+  <rect x="11" y="19" width="42" height="26.5" rx="2.2" fill="#214237" stroke="#997f42" stroke-width="1"/>
+  <!-- Layered page edges under open spread -->
+  <path d="M12.8 43.8 C19 41.2 26.2 41.4 31.2 44.2 L32.8 44.2 C37.8 41.4 45 41.2 51.2 43.8 L51.2 40.6 L12.8 40.6 Z" fill="#d7ccb7"/>
+  <!-- Left open page -->
+  <path d="M14.2 17.8 C20.4 15.8 27.6 16.4 31.6 20.1 L31.6 42.9 C27.2 40.0 20.4 39.8 14.2 41.9 Z" fill="url(#or-page-l)"/>
+  <!-- Right open page -->
+  <path d="M49.8 17.8 C43.6 15.8 36.4 16.4 32.4 20.1 L32.4 42.9 C36.8 40.0 43.6 39.8 49.8 41.9 Z" fill="url(#or-page-r)"/>
+  <!-- Subtle outer page thickness lines -->
+  <path d="M13.2 19.6 L13.2 43.1" stroke="#e4dac7" stroke-width="1.1"/>
+  <path d="M50.8 19.6 L50.8 43.1" stroke="#e4dac7" stroke-width="1.1"/>
+  <!-- Burnished amber-gold V-notched ribbon bookmark -->
+  <path d="M30.5 19.4 C30.9 17.8 32.5 16.8 34.4 16.6 L33.5 19.2 L33.5 49.0 L32.0 47.0 L30.5 49.0 Z" fill="url(#or-gold)"/>
+  <path d="M32.1 19.2 L33.5 19.2 L33.5 49.0 L32.1 47.1 Z" fill="#b47710" opacity="0.35"/>
+</svg>

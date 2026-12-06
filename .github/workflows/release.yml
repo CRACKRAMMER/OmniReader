@@ -1,0 +1,374 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release version label for manual builds (e.g. v2.1.0)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build-web:
+    name: Web PWA Bundle
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version tag
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_TAG" ]; then
+            VERSION="$INPUT_TAG"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            VERSION="$REF_NAME"
+          else
+            BASE_VER="$(node -p 'require("./package.json").version')"
+            VERSION="v${BASE_VER:-2.1.0}-dev.${RUN_NUMBER}"
+          fi
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Invalid release version tag: $VERSION"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Build Web dist
+        env:
+          VITE_DEFAULT_SOURCE_URL: ${{ vars.VITE_DEFAULT_SOURCE_URL }}
+        run: |
+          npm ci
+          npm run build
+
+      - name: Package Web tarball
+        shell: bash
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          mkdir -p staging
+          tar -czf "staging/omnireader-web-${VERSION}.tar.gz" -C dist .
+
+      - name: Upload Web release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-web
+          path: staging/*
+          if-no-files-found: error
+
+  build-desktop:
+    name: Desktop (${{ matrix.label }})
+    needs: build-web
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            tauri_args: ""
+          - label: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            tauri_args: ""
+          - label: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            tauri_args: "--target aarch64-apple-darwin"
+          - label: macos-x64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            tauri_args: "--target x86_64-apple-darwin"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Tauri dependencies
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libxdo-dev \
+            libssl-dev
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: desktop-${{ matrix.target }}
+
+      - name: Install npm deps & build Tauri bundles
+        shell: bash
+        env:
+          VERSION: ${{ needs.build-web.outputs.version }}
+          VITE_DEFAULT_SOURCE_URL: ${{ vars.VITE_DEFAULT_SOURCE_URL }}
+        run: |
+          npm ci
+          APP_VER="${VERSION#v}"
+          if [[ "$APP_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            node -e '
+              const fs = require("fs");
+              const ver = process.argv[1];
+              for (const p of ["package.json", "src-tauri/tauri.conf.json"]) {
+                const data = JSON.parse(fs.readFileSync(p, "utf8"));
+                data.version = ver;
+                fs.writeFileSync(p, JSON.stringify(data, null, 2) + "\n");
+              }
+              const cargoPath = "src-tauri/Cargo.toml";
+              const cargo = fs.readFileSync(cargoPath, "utf8").replace(/^version = "[^"]*"/m, `version = "${ver}"`);
+              fs.writeFileSync(cargoPath, cargo);
+            ' "$APP_VER"
+          fi
+          npx tauri build ${{ matrix.tauri_args }}
+
+      - name: Collect desktop installers
+        shell: bash
+        run: |
+          mkdir -p staging
+          find src-tauri/target -type f \
+            \( -name "*.deb" -o -name "*.rpm" -o -name "*.AppImage" -o -name "*.msi" -o -name "*-setup.exe" -o -name "*.dmg" \) \
+            -exec cp -v {} staging/ \;
+          test -n "$(ls -A staging)"
+
+      - name: Upload desktop release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-desktop-${{ matrix.label }}
+          path: staging/*
+          if-no-files-found: error
+
+  build-android:
+    name: Android APK (arm64-v8a)
+    needs: build-web
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install Linux host dependencies for Tauri CLI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libxdo-dev \
+            libssl-dev
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Configure Android SDK 36, Build-Tools 36 & NDK 29
+        shell: bash
+        run: |
+          ANDROID_SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          sudo chown -R "$USER:$USER" "$ANDROID_SDK"
+          SDKMANAGER="$(find "$ANDROID_SDK/cmdline-tools" -type f -name sdkmanager | sort -V | tail -n1)"
+          test -x "$SDKMANAGER"
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_SDK" --licenses >/dev/null || true
+          "$SDKMANAGER" --sdk_root="$ANDROID_SDK" --install \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;36.0.0" \
+            "ndk;29.0.14206865"
+          echo "ANDROID_HOME=$ANDROID_SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$ANDROID_SDK/ndk/29.0.14206865" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK/ndk/29.0.14206865" >> "$GITHUB_ENV"
+          echo "$ANDROID_SDK/platform-tools" >> "$GITHUB_PATH"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: android-aarch64
+
+      - name: Build Android Release APK (arm64)
+        env:
+          VERSION: ${{ needs.build-web.outputs.version }}
+          VITE_DEFAULT_SOURCE_URL: ${{ vars.VITE_DEFAULT_SOURCE_URL }}
+          ANDROID_HOME: ${{ env.ANDROID_HOME }}
+          ANDROID_SDK_ROOT: ${{ env.ANDROID_SDK_ROOT }}
+          NDK_HOME: ${{ env.NDK_HOME }}
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
+        run: |
+          npm ci
+          APP_VER="${VERSION#v}"
+          if [[ "$APP_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            node -e '
+              const fs = require("fs");
+              const ver = process.argv[1];
+              for (const p of ["package.json", "src-tauri/tauri.conf.json"]) {
+                const data = JSON.parse(fs.readFileSync(p, "utf8"));
+                data.version = ver;
+                fs.writeFileSync(p, JSON.stringify(data, null, 2) + "\n");
+              }
+              const cargoPath = "src-tauri/Cargo.toml";
+              const cargo = fs.readFileSync(cargoPath, "utf8").replace(/^version = "[^"]*"/m, `version = "${ver}"`);
+              fs.writeFileSync(cargoPath, cargo);
+            ' "$APP_VER"
+          fi
+          npx tauri android build --apk --target aarch64
+
+      - name: Align, Sign & Verify Android APK
+        shell: bash
+        env:
+          VERSION: ${{ needs.build-web.outputs.version }}
+          REF_NAME: ${{ github.ref }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          mkdir -p staging
+          UNSIGNED_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*-unsigned.apk' | head -n1)"
+          if [ -z "$UNSIGNED_APK" ]; then
+            UNSIGNED_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | head -n1)"
+          fi
+          test -f "$UNSIGNED_APK"
+          ALIGNED_APK="/tmp/omnireader-aligned.apk"
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/36.0.0"
+          "$BUILD_TOOLS/zipalign" -p -f 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ]; then
+            umask 077
+            trap 'rm -f /tmp/release.jks /tmp/omnireader-aligned.apk' EXIT
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > /tmp/release.jks
+            chmod 600 /tmp/release.jks
+            OUT_APK="staging/OmniReader_${VERSION}_android_arm64.apk"
+            export EFFECTIVE_KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+            "$BUILD_TOOLS/apksigner" sign \
+              --v4-signing-enabled false \
+              --ks /tmp/release.jks \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --ks-pass "env:ANDROID_KEYSTORE_PASSWORD" \
+              --key-pass "env:EFFECTIVE_KEY_PASS" \
+              --out "$OUT_APK" \
+              "$ALIGNED_APK"
+            "$BUILD_TOOLS/apksigner" verify --print-certs "$OUT_APK"
+            rm -f /tmp/release.jks
+          elif [[ "$REF_NAME" == refs/tags/v* ]]; then
+            echo "::error::Missing ANDROID_KEYSTORE_BASE64 / ANDROID_KEY_ALIAS / ANDROID_KEYSTORE_PASSWORD secrets for tagged release!"
+            exit 1
+          else
+            umask 077
+            trap 'rm -f /tmp/test.jks /tmp/omnireader-aligned.apk' EXIT
+            echo "::notice::Manual dispatch build without release keystore; signing with an ephemeral test keystore."
+            export TEST_KS_PASS="omnireader"
+            keytool -genkeypair -v \
+              -keystore /tmp/test.jks \
+              -alias omnireader-test \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 3650 \
+              -storepass:env TEST_KS_PASS \
+              -keypass:env TEST_KS_PASS \
+              -dname "CN=OmniReader,O=OmniReader,C=US"
+            OUT_APK="staging/OmniReader_${VERSION}_android_arm64-test-signed.apk"
+            "$BUILD_TOOLS/apksigner" sign \
+              --v4-signing-enabled false \
+              --ks /tmp/test.jks \
+              --ks-key-alias omnireader-test \
+              --ks-pass "env:TEST_KS_PASS" \
+              --key-pass "env:TEST_KS_PASS" \
+              --out "$OUT_APK" \
+              "$ALIGNED_APK"
+            "$BUILD_TOOLS/apksigner" verify --print-certs "$OUT_APK"
+            rm -f /tmp/test.jks
+          fi
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: staging/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-web, build-desktop, build-android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Generate bilingual release notes (ZH / EN)
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.build-web.outputs.version }}
+          ASSETS_DIR: release-assets
+        run: |
+          node .github/scripts/generate_release_notes.mjs > release-notes.md
+          cat release-notes.md
+
+      - name: Create GitHub Release & attach binaries
+        uses: softprops/action-gh-release@v2
+        with:
+          name: OmniReader ${{ needs.build-web.outputs.version }}
+          files: release-assets/*
+          body_path: release-notes.md
+          generate_release_notes: false

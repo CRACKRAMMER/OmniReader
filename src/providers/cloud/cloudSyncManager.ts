@@ -1,0 +1,285 @@
+import { deleteKv, getKv, setKv } from '../../storage/repositories.ts';
+import { hydrateLocalLibrary } from '../../stores/libraryStore.ts';
+import { hydrateReaderStore } from '../../stores/readerStore.ts';
+import { hydrateReadingStats } from '../../stores/statsStore.ts';
+import { refreshPendingCount } from '../../stores/syncStore.ts';
+import type { SourceCredentialEntry } from '../../types/index.ts';
+import {
+    deleteSourceCredential,
+    loadAllSourceCredentials,
+    saveSourceCredential,
+} from '../auth/credentialStore.ts';
+import type {
+    CloudSyncResult,
+    GoogleDriveSyncConfig,
+    WebDavSyncConfig,
+} from './cloudSyncTypes.ts';
+import {
+    consumePendingWebGoogleDriveCallback,
+    fetchGoogleDriveAccountInfo,
+    getDefaultGoogleDriveClientId,
+    startGoogleDriveAuth,
+    syncWithGoogleDrive,
+} from './googleDriveSync.ts';
+import { syncWithWebDav, testWebDavConnection } from './webdavSync.ts';
+
+const WEBDAV_CONFIG_KV = 'cloud_webdav_config_v1';
+const GDRIVE_CONFIG_KV = 'cloud_gdrive_config_v1';
+const WEBDAV_CRED_ID = '__cloud_webdav__';
+const GDRIVE_CRED_ID = '__cloud_gdrive__';
+
+export interface CloudSyncOverview {
+    webdav: (WebDavSyncConfig & { hasPassword: boolean }) | null;
+    gdrive: (GoogleDriveSyncConfig & { connected: boolean }) | null;
+}
+
+async function getCloudCredential(credId: string): Promise<SourceCredentialEntry | null> {
+    const bundle = await loadAllSourceCredentials();
+    return bundle.credentials.get(credId) ?? null;
+}
+
+export async function loadCloudSyncOverview(): Promise<CloudSyncOverview> {
+    const [webdavCfg, gdriveCfg, credBundle] = await Promise.all([
+        getKv<WebDavSyncConfig>(WEBDAV_CONFIG_KV),
+        getKv<GoogleDriveSyncConfig>(GDRIVE_CONFIG_KV),
+        loadAllSourceCredentials(),
+    ]);
+
+    const webdavCred = credBundle.credentials.get(WEBDAV_CRED_ID);
+    const gdriveCred = credBundle.credentials.get(GDRIVE_CRED_ID);
+
+    return {
+        webdav: webdavCfg?.url
+            ? {
+                  ...webdavCfg,
+                  hasPassword: Boolean(webdavCred?.access_token),
+              }
+            : null,
+        gdrive: {
+            clientId: gdriveCfg?.clientId || getDefaultGoogleDriveClientId(),
+            email: gdriveCfg?.email,
+            displayName: gdriveCfg?.displayName,
+            syncBookFiles: Boolean(gdriveCfg?.syncBookFiles),
+            lastSyncAt: gdriveCfg?.lastSyncAt ?? null,
+            connected: Boolean(gdriveCred?.access_token),
+        },
+    };
+}
+
+export async function saveAndTestWebDavConfig(input: {
+    url: string;
+    username: string;
+    password: string;
+    syncBookFiles: boolean;
+}): Promise<{ entriesCount: number }> {
+    const existingCred = await getCloudCredential(WEBDAV_CRED_ID);
+    const effectivePassword = input.password || existingCred?.access_token || '';
+    const testRes = await testWebDavConnection(
+        { url: input.url.trim(), username: input.username.trim() },
+        effectivePassword,
+    );
+
+    const prevCfg = await getKv<WebDavSyncConfig>(WEBDAV_CONFIG_KV);
+    const cfg: WebDavSyncConfig = {
+        url: input.url.trim(),
+        username: input.username.trim(),
+        syncBookFiles: input.syncBookFiles,
+        lastSyncAt: prevCfg?.lastSyncAt ?? null,
+    };
+    await setKv(WEBDAV_CONFIG_KV, cfg);
+    if (effectivePassword) {
+        await saveSourceCredential(
+            {
+                source_id: WEBDAV_CRED_ID,
+                base_url: cfg.url,
+                auth_type: 'bearer_token',
+                access_token: effectivePassword,
+                refresh_token: null,
+                expires_at: null,
+                session_id: null,
+                user_name: cfg.username,
+                updated_at: Date.now(),
+            },
+            { persistWebSession: true, setActiveSync: false },
+        );
+    }
+    return { entriesCount: testRes.entriesCount };
+}
+
+export async function clearWebDavConfig(): Promise<void> {
+    await deleteKv(WEBDAV_CONFIG_KV);
+    await deleteSourceCredential(WEBDAV_CRED_ID).catch(() => {});
+}
+
+export async function runWebDavSyncNow(syncBookFilesOverride?: boolean): Promise<CloudSyncResult> {
+    const cfg = await getKv<WebDavSyncConfig>(WEBDAV_CONFIG_KV);
+    if (!cfg?.url) {
+        throw new Error('WebDAV is not configured');
+    }
+    const cred = await getCloudCredential(WEBDAV_CRED_ID);
+    const nextCfg: WebDavSyncConfig = {
+        ...cfg,
+        syncBookFiles: syncBookFilesOverride ?? cfg.syncBookFiles,
+    };
+
+    const result = await syncWithWebDav({
+        config: nextCfg,
+        password: cred?.access_token ?? '',
+    });
+
+    await setKv(WEBDAV_CONFIG_KV, { ...nextCfg, lastSyncAt: result.syncedAt });
+    await hydrateAllAfterCloudSync();
+    return result;
+}
+
+export async function connectGoogleDriveAccount(input: {
+    clientId: string;
+    syncBookFiles: boolean;
+}): Promise<{ connected: boolean; email?: string }> {
+    const clientId = input.clientId.trim() || getDefaultGoogleDriveClientId();
+    const prevCfg = await getKv<GoogleDriveSyncConfig>(GDRIVE_CONFIG_KV);
+    await setKv(GDRIVE_CONFIG_KV, {
+        ...prevCfg,
+        clientId,
+        syncBookFiles: input.syncBookFiles,
+    } satisfies GoogleDriveSyncConfig);
+
+    const token = await startGoogleDriveAuth(clientId);
+    if (!token) {
+        // Web redirect flow in progress
+        return { connected: false };
+    }
+
+    const info = await fetchGoogleDriveAccountInfo(token.access_token).catch(() => ({
+        email: undefined,
+        displayName: undefined,
+    }));
+    await saveSourceCredential(
+        {
+            source_id: GDRIVE_CRED_ID,
+            base_url: 'https://www.googleapis.com/drive/v3',
+            auth_type: 'oauth2_pkce',
+            access_token: token.access_token,
+            refresh_token: token.refresh_token,
+            expires_at: token.expires_at,
+            session_id: null,
+            user_email: info.email,
+            user_name: info.displayName,
+            updated_at: Date.now(),
+        },
+        { persistWebSession: true, setActiveSync: false },
+    );
+    await setKv(GDRIVE_CONFIG_KV, {
+        clientId,
+        email: info.email,
+        displayName: info.displayName,
+        syncBookFiles: input.syncBookFiles,
+        lastSyncAt: prevCfg?.lastSyncAt ?? null,
+    } satisfies GoogleDriveSyncConfig);
+    return { connected: true, email: info.email };
+}
+
+export async function completeWebGoogleDriveCallbackIfPresent(): Promise<string | null> {
+    const res = await consumePendingWebGoogleDriveCallback();
+    if (!res) return null;
+    const prevCfg = await getKv<GoogleDriveSyncConfig>(GDRIVE_CONFIG_KV);
+    const info = await fetchGoogleDriveAccountInfo(res.token.access_token).catch(() => ({
+        email: undefined,
+        displayName: undefined,
+    }));
+    await saveSourceCredential(
+        {
+            source_id: GDRIVE_CRED_ID,
+            base_url: 'https://www.googleapis.com/drive/v3',
+            auth_type: 'oauth2_pkce',
+            access_token: res.token.access_token,
+            refresh_token: res.token.refresh_token,
+            expires_at: res.token.expires_at,
+            session_id: null,
+            user_email: info.email,
+            user_name: info.displayName,
+            updated_at: Date.now(),
+        },
+        { persistWebSession: true, setActiveSync: false },
+    );
+    await setKv(GDRIVE_CONFIG_KV, {
+        clientId: res.clientId,
+        email: info.email,
+        displayName: info.displayName,
+        syncBookFiles: prevCfg?.syncBookFiles ?? false,
+        lastSyncAt: prevCfg?.lastSyncAt ?? null,
+    } satisfies GoogleDriveSyncConfig);
+    return info.email || 'Google Drive';
+}
+
+export async function disconnectGoogleDriveAccount(): Promise<void> {
+    const existingCred = await getCloudCredential(GDRIVE_CRED_ID).catch(() => null);
+    const tokenToRevoke = existingCred?.refresh_token || existingCred?.access_token;
+    if (tokenToRevoke) {
+        const body = new URLSearchParams({ token: tokenToRevoke }).toString();
+        await globalThis
+            .fetch('https://oauth2.googleapis.com/revoke', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body,
+            })
+            .catch(() => {});
+    }
+    const prevCfg = await getKv<GoogleDriveSyncConfig>(GDRIVE_CONFIG_KV);
+    if (prevCfg) {
+        await setKv(GDRIVE_CONFIG_KV, {
+            clientId: prevCfg.clientId,
+            syncBookFiles: prevCfg.syncBookFiles,
+            lastSyncAt: null,
+        } satisfies GoogleDriveSyncConfig);
+    }
+    await deleteSourceCredential(GDRIVE_CRED_ID).catch(() => {});
+}
+
+export async function updateGoogleDriveSyncBooksOption(syncBookFiles: boolean): Promise<void> {
+    const prevCfg = await getKv<GoogleDriveSyncConfig>(GDRIVE_CONFIG_KV);
+    await setKv(GDRIVE_CONFIG_KV, {
+        clientId: prevCfg?.clientId || getDefaultGoogleDriveClientId(),
+        email: prevCfg?.email,
+        displayName: prevCfg?.displayName,
+        syncBookFiles,
+        lastSyncAt: prevCfg?.lastSyncAt ?? null,
+    } satisfies GoogleDriveSyncConfig);
+}
+
+export async function runGoogleDriveSyncNow(
+    syncBookFilesOverride?: boolean,
+): Promise<CloudSyncResult> {
+    const cfg = await getKv<GoogleDriveSyncConfig>(GDRIVE_CONFIG_KV);
+    const cred = await getCloudCredential(GDRIVE_CRED_ID);
+    if (!cfg?.clientId || !cred?.access_token) {
+        throw new Error('Google Drive is not connected');
+    }
+    const nextCfg: GoogleDriveSyncConfig = {
+        ...cfg,
+        syncBookFiles: syncBookFilesOverride ?? cfg.syncBookFiles,
+    };
+
+    const result = await syncWithGoogleDrive({
+        config: nextCfg,
+        credential: cred,
+        onTokenUpdated: async nextCred => {
+            await saveSourceCredential(nextCred, {
+                persistWebSession: true,
+                setActiveSync: false,
+            });
+        },
+    });
+    await setKv(GDRIVE_CONFIG_KV, { ...nextCfg, lastSyncAt: result.syncedAt });
+    await hydrateAllAfterCloudSync();
+    return result;
+}
+
+async function hydrateAllAfterCloudSync(): Promise<void> {
+    await Promise.all([
+        hydrateLocalLibrary(),
+        hydrateReaderStore(),
+        hydrateReadingStats(),
+        refreshPendingCount(),
+    ]);
+}

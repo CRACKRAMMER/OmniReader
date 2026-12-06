@@ -1,0 +1,252 @@
+import type { ImportedFont } from '../types/index.ts';
+
+const SAFE_FALLBACK_FONT_FAMILY =
+    "Georgia, 'Noto Serif SC', 'Source Han Serif SC', 'Noto Serif TC', 'Source Han Serif TC', serif";
+
+const SAFE_DATA_FONT_URL_RE =
+    /^data:(?:font\/(?:ttf|otf|woff|woff2|sfnt)|application\/(?:x-font-(?:ttf|otf|woff|woff2)|font-(?:woff|woff2|sfnt)|vnd\.ms-fontobject|octet-stream));base64,[A-Za-z0-9+/=\s]+$/i;
+
+const SAFE_CSS_DATA_URI_RE =
+    /^data:(?:image\/(?:png|jpeg|jpg|gif|webp|avif)|font\/(?:ttf|otf|woff|woff2|sfnt)|application\/(?:x-font-(?:ttf|otf|woff|woff2)|font-(?:woff|woff2|sfnt)|vnd\.ms-fontobject));base64,[A-Za-z0-9+/=\s]+$/i;
+
+function stripStyleBreakout(css: string): string {
+    let prev = '';
+    let cur = css;
+    while (cur !== prev) {
+        prev = cur;
+        cur = cur.replace(/<\/\s*style/gi, '');
+    }
+    return cur.replace(/</g, '');
+}
+
+export function isSafeCssUrlValue(rawUrl: string): boolean {
+    const trimmed = rawUrl.trim().replace(/^['"]|['"]$/g, '').trim();
+    if (!trimmed) return false;
+    if (/^blob:/i.test(trimmed)) return !/[\s"'()<>\\]/.test(trimmed);
+    return SAFE_CSS_DATA_URI_RE.test(trimmed);
+}
+
+export function isSafeImportedFontDataUrl(dataUrl: string): boolean {
+    if (typeof dataUrl !== 'string') return false;
+    const trimmed = dataUrl.trim();
+    if (!trimmed || /["'()<>\\]/.test(trimmed) || /<\/\s*style/i.test(trimmed)) {
+        return false;
+    }
+    return SAFE_DATA_FONT_URL_RE.test(trimmed);
+}
+
+/**
+ * Sanitize CSS `font-family` values before interpolating into `<style>` tags.
+ * Rejects CSS breakout syntax (`;`, `{`, `}`, `</style`, `url(`, `expression(`).
+ */
+export function sanitizeFontFamily(raw: string | null | undefined): string {
+    if (typeof raw !== 'string') return SAFE_FALLBACK_FONT_FAMILY;
+    const cleaned = stripStyleBreakout(raw)
+        .replace(/[\r\n\0;{}<>]/g, ' ')
+        .trim();
+    if (!cleaned || /(?:url\s*\(|expression\s*\(|@import|javascript:)/i.test(cleaned)) {
+        return SAFE_FALLBACK_FONT_FAMILY;
+    }
+    const families = cleaned
+        .split(',')
+        .map(part => part.trim())
+        .filter(Boolean)
+        .map(part => {
+            const unquoted = part.replace(/^['"]+|['"]+$/g, '').trim();
+            if (!unquoted) return '';
+            const safeChars = unquoted.replace(/[^a-zA-Z0-9\u00A0-\uFFFF _.-]/g, '').trim();
+            if (!safeChars) return '';
+            if (/^(?:serif|sans-serif|monospace|cursive|fantasy|system-ui|ui-serif|ui-sans-serif|ui-monospace)$/i.test(safeChars)) {
+                return safeChars;
+            }
+            return /\s/.test(safeChars) ? `'${safeChars}'` : safeChars;
+        })
+        .filter(Boolean);
+
+    return families.length > 0 ? families.join(', ') : SAFE_FALLBACK_FONT_FAMILY;
+}
+
+/**
+ * Build validated `@font-face` declarations for user-imported local fonts.
+ */
+export function buildImportedFontFaceCss(fonts: ImportedFont[]): string {
+    return fonts
+        .filter(f => isSafeImportedFontDataUrl(f.dataUrl))
+        .map(f => {
+            const safeName = stripStyleBreakout(f.name)
+                .replace(/["\\\r\n;{}<>]/g, '')
+                .trim();
+            if (!safeName) return '';
+            return `@font-face { font-family: "${safeName}"; src: url("${f.dataUrl.trim()}"); font-display: swap; }`;
+        })
+        .filter(Boolean)
+        .join('\n');
+}
+
+function splitCssDeclarations(cssText: string): string[] {
+    const result: string[] = [];
+    let current = '';
+    let quote: '"' | "'" | null = null;
+    let parenDepth = 0;
+    let escaped = false;
+    for (let i = 0; i < cssText.length; i++) {
+        const ch = cssText[i];
+        if (escaped) {
+            current += ch;
+            escaped = false;
+            continue;
+        }
+        if (ch === '\\') {
+            current += ch;
+            escaped = true;
+            continue;
+        }
+        if (quote) {
+            current += ch;
+            if (ch === quote) quote = null;
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            quote = ch;
+            current += ch;
+            continue;
+        }
+        if (ch === '(') {
+            parenDepth++;
+            current += ch;
+            continue;
+        }
+        if (ch === ')' && parenDepth > 0) {
+            parenDepth--;
+            current += ch;
+            continue;
+        }
+        if (ch === ';' && parenDepth === 0) {
+            result.push(current);
+            current = '';
+            continue;
+        }
+        current += ch;
+    }
+    if (current) result.push(current);
+    return result;
+}
+
+function sanitizeDeclarationBlock(cssText: string): string {
+    const cleaned = stripStyleBreakout(cssText);
+    const decls: string[] = [];
+    for (const rawDecl of splitCssDeclarations(cleaned)) {
+        const idx = rawDecl.indexOf(':');
+        if (idx <= 0) continue;
+        const prop = rawDecl.slice(0, idx).trim();
+        let val = rawDecl.slice(idx + 1).trim();
+        if (!prop || !val) continue;
+        if (!/^[a-zA-Z-][a-zA-Z0-9_-]*$/.test(prop)) continue;
+        if (/^(?:behavior|-moz-binding)$/i.test(prop)) continue;
+        if (/(?:expression\s*\(|javascript:|@import|image-set\s*\()/i.test(val)) continue;
+
+        let blocked = false;
+        val = val.replace(/url\(\s*([^)]*?)\s*\)/gi, (full, inner: string) => {
+            if (isSafeCssUrlValue(inner)) {
+                return full;
+            }
+            blocked = true;
+            return 'none';
+        });
+        if (blocked && /^(?:src|background|background-image|list-style-image|content|cursor|mask|mask-image|border-image|border-image-source)$/i.test(prop)) {
+            continue;
+        }
+        decls.push(`${prop}: ${val}`);
+    }
+    return decls.join('; ');
+}
+
+function sanitizeFontFaceRule(cssText: string): string {
+    const match = cssText.match(/^@font-face\s*\{([\s\S]*)\}\s*$/i);
+    if (!match) return '';
+    const inner = sanitizeDeclarationBlock(match[1]);
+    // Must retain a valid font-family and local/safe src
+    if (!/font-family\s*:/i.test(inner) || !/src\s*:/i.test(inner)) return '';
+    return `@font-face { ${inner} }`;
+}
+
+function scopeSelectors(selectorText: string, scopeSelector: string): string {
+    return selectorText
+        .split(',')
+        .map(selector => {
+            const clean = stripStyleBreakout(selector)
+                .trim()
+                .replace(/^(?:html|body|:root)\b\s*/i, '');
+            return clean ? `${scopeSelector} ${clean}` : scopeSelector;
+        })
+        .join(', ');
+}
+
+function fallbackScopeCss(css: string, scopeSelector: string): string {
+    // Strip comments, @import/@charset/@namespace, and </style breakouts
+    const stripped = stripStyleBreakout(css)
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/@(?:import|charset|namespace)\b[^;]*;/gi, '');
+
+    const out: string[] = [];
+    const ruleRe = /([^{}@]+)\{([^{}]*)\}/g;
+    let m: RegExpExecArray | null;
+    while ((m = ruleRe.exec(stripped)) !== null) {
+        const sel = m[1].trim();
+        const body = sanitizeDeclarationBlock(m[2]);
+        if (!sel || !body) continue;
+        out.push(`${scopeSelectors(sel, scopeSelector)} { ${body} }`);
+    }
+    return stripStyleBreakout(out.join('\n'));
+}
+
+/**
+ * Scope user or EPUB CSS strictly inside `.or-reader-scope` (or `.or-epub-body`)
+ * while stripping `</style>` breakouts, `@import`, external `url(...)` exfiltration,
+ * and legacy CSS script vectors.
+ */
+export function scopeReaderCss(css: string, scopeSelector = '.or-reader-scope'): string {
+    if (!css || !css.trim()) return '';
+    const preCleaned = stripStyleBreakout(css).replace(/@(?:import|charset|namespace)\b[^;]*;/gi, '');
+    if (!preCleaned.trim()) return '';
+
+    if (typeof CSSStyleSheet === 'undefined') {
+        return fallbackScopeCss(preCleaned, scopeSelector);
+    }
+
+    let sheet: CSSStyleSheet;
+    try {
+        sheet = new CSSStyleSheet();
+        sheet.replaceSync(preCleaned);
+    } catch {
+        return fallbackScopeCss(preCleaned, scopeSelector);
+    }
+
+    const visit = (rules: CSSRuleList): string =>
+        Array.from(rules)
+            .map(rule => {
+                if (typeof CSSStyleRule !== 'undefined' && rule instanceof CSSStyleRule) {
+                    const decls = sanitizeDeclarationBlock(rule.style.cssText);
+                    if (!decls) return '';
+                    return `${scopeSelectors(rule.selectorText, scopeSelector)}{${decls}}`;
+                }
+                if (typeof CSSMediaRule !== 'undefined' && rule instanceof CSSMediaRule) {
+                    const inner = visit(rule.cssRules);
+                    if (!inner.trim()) return '';
+                    return `@media ${stripStyleBreakout(rule.conditionText)}{${inner}}`;
+                }
+                if (typeof CSSSupportsRule !== 'undefined' && rule instanceof CSSSupportsRule) {
+                    const inner = visit(rule.cssRules);
+                    if (!inner.trim()) return '';
+                    return `@supports ${stripStyleBreakout(rule.conditionText)}{${inner}}`;
+                }
+                if (typeof CSSFontFaceRule !== 'undefined' && rule instanceof CSSFontFaceRule) {
+                    return sanitizeFontFaceRule(rule.cssText);
+                }
+                return '';
+            })
+            .filter(Boolean)
+            .join('\n');
+
+    return stripStyleBreakout(visit(sheet.cssRules));
+}

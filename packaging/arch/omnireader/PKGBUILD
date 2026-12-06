@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: MIT
+pkgname=omnireader
+pkgver=2.1.0
+pkgrel=1
+pkgdesc='Local-first Warm Paper Study cross-platform e-book reader (TXT, Markdown, EPUB, PDF)'
+arch=('x86_64' 'aarch64')
+url='https://github.com/CRACKRAMMER/OmniReader'
+license=('MIT')
+depends=(
+  'cairo'
+  'gdk-pixbuf2'
+  'glib2'
+  'gtk3'
+  'hicolor-icon-theme'
+  'libsoup3'
+  'openssl'
+  'webkit2gtk-4.1'
+)
+makedepends=(
+  'cargo'
+  'nodejs'
+  'npm'
+  'pkgconf'
+  'rust'
+)
+optdepends=(
+  'libappindicator-gtk3: optional tray icon integration on desktop environments'
+)
+conflicts=('omnireader-git' 'omnireader-bin')
+options=('!lto' '!debug')
+source=("OmniReader-${pkgver}.tar.gz::https://github.com/CRACKRAMMER/OmniReader/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$srcdir/OmniReader-${pkgver}"
+  npm ci
+  local target
+  target="$(rustc -vV | sed -n 's/^host: //p')"
+  cargo fetch --locked --target "$target" --manifest-path src-tauri/Cargo.toml
+}
+
+build() {
+  cd "$srcdir/OmniReader-${pkgver}"
+  export CARGO_TARGET_DIR="$srcdir/target"
+  npm run build
+  cargo build --release --locked --frozen --manifest-path src-tauri/Cargo.toml --bin omnireader
+}
+
+package() {
+  cd "$srcdir/OmniReader-${pkgver}"
+  if [ -f "$srcdir/target/release/omnireader" ]; then
+    install -Dm755 "$srcdir/target/release/omnireader" "$pkgdir/usr/bin/omnireader"
+  else
+    install -Dm755 src-tauri/target/release/omnireader "$pkgdir/usr/bin/omnireader"
+  fi
+  install -Dm644 packaging/linux/com.crackrammer.omnireader.desktop \
+    "$pkgdir/usr/share/applications/com.crackrammer.omnireader.desktop"
+  if [ -f src-tauri/icons/32x32.png ]; then
+    install -Dm644 src-tauri/icons/32x32.png \
+      "$pkgdir/usr/share/icons/hicolor/32x32/apps/com.crackrammer.omnireader.png"
+  fi
+  if [ -f src-tauri/icons/64x64.png ]; then
+    install -Dm644 src-tauri/icons/64x64.png \
+      "$pkgdir/usr/share/icons/hicolor/64x64/apps/com.crackrammer.omnireader.png"
+  fi
+  if [ -f src-tauri/icons/128x128.png ]; then
+    install -Dm644 src-tauri/icons/128x128.png \
+      "$pkgdir/usr/share/icons/hicolor/128x128/apps/com.crackrammer.omnireader.png"
+  fi
+  if [ -f "src-tauri/icons/128x128@2x.png" ]; then
+    install -Dm644 "src-tauri/icons/128x128@2x.png" \
+      "$pkgdir/usr/share/icons/hicolor/256x256/apps/com.crackrammer.omnireader.png"
+  fi
+  if [ -f public/favicon.svg ]; then
+    install -Dm644 public/favicon.svg \
+      "$pkgdir/usr/share/icons/hicolor/scalable/apps/com.crackrammer.omnireader.svg"
+  fi
+  if [ -f LICENSE ]; then
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  fi
+  if [ -f README.md ]; then
+    install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  fi
+}
