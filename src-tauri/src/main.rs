@@ -3,8 +3,14 @@
 
 #[cfg(target_os = "linux")]
 fn configure_linux_webkit_env() {
+    // Use XDG Desktop Portal for GTK file pickers so KDE Plasma opens Dolphin/KDialog
+    // and GNOME opens GNOME Files natively.
+    if std::env::var_os("GTK_USE_PORTAL").is_none() {
+        std::env::set_var("GTK_USE_PORTAL", "1");
+    }
+
     // WebKitGTK 4.1's DMABUF renderer frequently causes blank/white windows on
-    // GNOME Wayland and hybrid/NVIDIA GPU setups. Fall back to the stable SHM
+    // GNOME/KDE Wayland and hybrid/NVIDIA GPU setups. Fall back to the stable SHM
     // renderer on Wayland unless the user explicitly overrides this variable.
     if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none()
         && (std::env::var_os("WAYLAND_DISPLAY").is_some()
