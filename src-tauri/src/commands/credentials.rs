@@ -97,7 +97,7 @@ impl CredentialsStore {
         let _guard = self.lock()?;
         let data = self.read_locked()?;
         let mut credentials: Vec<SourceCredentialEntry> = data.credentials.into_values().collect();
-        credentials.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        credentials.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
         Ok(SourceCredentialsSnapshot {
             active_sync_source_id: data.active_sync_source_id,
             credentials,
@@ -125,7 +125,7 @@ impl CredentialsStore {
         self.write_locked(&data)?;
 
         let mut credentials: Vec<SourceCredentialEntry> = data.credentials.into_values().collect();
-        credentials.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        credentials.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
         Ok(SourceCredentialsSnapshot {
             active_sync_source_id: data.active_sync_source_id,
             credentials,
@@ -143,7 +143,7 @@ impl CredentialsStore {
         self.write_locked(&data)?;
 
         let mut credentials: Vec<SourceCredentialEntry> = data.credentials.into_values().collect();
-        credentials.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        credentials.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
         Ok(SourceCredentialsSnapshot {
             active_sync_source_id: data.active_sync_source_id,
             credentials,
