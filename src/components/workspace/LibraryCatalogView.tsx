@@ -134,6 +134,9 @@ export function LibraryCatalogView({
         return Array.from(set).sort((a, b) => a.localeCompare(b));
     }, [catalogBooks]);
 
+    const effectiveTagFilter =
+        tagFilter !== 'all' && allTags.includes(tagFilter) ? tagFilter : 'all';
+
     const filtered = useMemo(() => {
         const q = query.trim().toLowerCase();
         const list = catalogBooks.filter(book => {
@@ -145,7 +148,7 @@ export function LibraryCatalogView({
                         : book.remoteRefs.filter(r => r.sourceId === activeSourceId);
                 if (!matchingRefs.some(r => r.visibility === visibilityFilter)) return false;
             }
-            if (tagFilter !== 'all' && !book.tags.includes(tagFilter)) return false;
+            if (effectiveTagFilter !== 'all' && !book.tags.includes(effectiveTagFilter)) return false;
             if (q) {
                 const hay =
                     `${book.title} ${book.author} ${book.filename} ${book.tags.join(' ')}`.toLowerCase();
@@ -161,7 +164,7 @@ export function LibraryCatalogView({
             return b.updatedAt - a.updatedAt;
         });
         return list;
-    }, [catalogBooks, query, formatFilter, visibilityFilter, tagFilter, sort, activeSourceId]);
+    }, [catalogBooks, query, formatFilter, visibilityFilter, effectiveTagFilter, sort, activeSourceId]);
 
     const filterKey = `${activeSourceId}|${activeSubFilter}|${query}|${formatFilter}|${visibilityFilter}|${tagFilter}|${sort}|${viewMode}`;
     const [windowState, setWindowState] = useState({ key: filterKey, count: CATALOG_PAGE_SIZE });
@@ -459,7 +462,7 @@ export function LibraryCatalogView({
 
                 {allTags.length > 0 ? (
                     <Select<string>
-                        value={tagFilter}
+                        value={effectiveTagFilter}
                         onChange={setTagFilter}
                         ariaLabel="Tag"
                         testId="library-tag-filter"

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useI18n } from '../../i18n/index.ts';
 import type { HighlightColor } from '../../types/index.ts';
 import { IconClose } from '../ui/Icons.tsx';
@@ -29,6 +29,16 @@ export function SelectionPopover({
 }) {
     const { t } = useI18n();
     const [copied, setCopied] = useState(false);
+    const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+    useEffect(() => {
+        return () => {
+            if (copyTimerRef.current) {
+                clearTimeout(copyTimerRef.current);
+                copyTimerRef.current = null;
+            }
+        };
+    }, [quote, position?.x, position?.y]);
 
     if (!position || !quote) return null;
 
@@ -40,20 +50,24 @@ export function SelectionPopover({
 
     const left =
         typeof window !== 'undefined'
-            ? Math.max(12, Math.min(window.innerWidth - 340, position.x - 160))
+            ? Math.max(12, Math.min(Math.max(12, window.innerWidth - 340), position.x - 160))
             : position.x;
+    const rawTop = position.y > 76 ? position.y - 54 : position.y + 22;
     const top =
         typeof window !== 'undefined'
-            ? position.y > 76
-                ? position.y - 54
-                : Math.min(window.innerHeight - 68, position.y + 22)
-            : position.y;
+            ? Math.max(12, Math.min(Math.max(12, window.innerHeight - 68), rawTop))
+            : rawTop;
 
     const handleCopy = async () => {
+        if (copyTimerRef.current) {
+            clearTimeout(copyTimerRef.current);
+            copyTimerRef.current = null;
+        }
         try {
             await navigator.clipboard.writeText(quote);
             setCopied(true);
-            setTimeout(() => {
+            copyTimerRef.current = setTimeout(() => {
+                copyTimerRef.current = null;
                 setCopied(false);
                 onDismiss();
             }, 550);

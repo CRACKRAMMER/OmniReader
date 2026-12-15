@@ -1698,7 +1698,13 @@ async function run() {
         await page.getByTestId('settings-backup-section').waitFor();
         await page.getByTestId('settings-storage-section').waitFor();
         const aboutTxt = (await page.getByTestId('settings-about-section').textContent()) ?? '';
-        assert.match(aboutTxt, /v2\.1\.0/);
+        const pkgVersion = JSON.parse(
+            await fs.readFile(path.join(process.cwd(), 'package.json'), 'utf8'),
+        ).version;
+        assert.ok(
+            aboutTxt.includes(`v${pkgVersion}`),
+            `About section must display current app version v${pkgVersion} (got "${aboutTxt.slice(0, 120)}")`,
+        );
         await page.keyboard.press('Escape');
         await page.getByTestId('settings-modal').waitFor({ state: 'hidden' });
 

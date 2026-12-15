@@ -155,6 +155,35 @@ export const statsStore = createStore<StatsState>({
     statusCounts: { unread: 0, reading: 0, finished: 0, totalBooks: 0 },
 });
 
+let prevLibSnapshot = {
+    localMetas: libraryStore.getState().localMetas,
+    remoteCatalogs: libraryStore.getState().remoteCatalogs,
+    progressMap: libraryStore.getState().progressMap,
+    syncedBookStates: libraryStore.getState().syncedBookStates,
+};
+
+libraryStore.subscribe(() => {
+    const lib = libraryStore.getState();
+    if (
+        lib.localMetas === prevLibSnapshot.localMetas &&
+        lib.remoteCatalogs === prevLibSnapshot.remoteCatalogs &&
+        lib.progressMap === prevLibSnapshot.progressMap &&
+        lib.syncedBookStates === prevLibSnapshot.syncedBookStates
+    ) {
+        return;
+    }
+    prevLibSnapshot = {
+        localMetas: lib.localMetas,
+        remoteCatalogs: lib.remoteCatalogs,
+        progressMap: lib.progressMap,
+        syncedBookStates: lib.syncedBookStates,
+    };
+    const current = statsStore.getState();
+    const unified = computeUnifiedBooks(lib);
+    const computed = aggregateReadingStats(current.sessions, unified);
+    statsStore.setState({ ...computed });
+});
+
 export async function hydrateReadingStats(): Promise<void> {
     statsStore.setState({ loading: true });
     try {

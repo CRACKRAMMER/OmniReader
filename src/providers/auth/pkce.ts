@@ -60,6 +60,7 @@ export function buildOAuthAuthorizeUrl(params: {
     codeChallenge: string;
     signup?: boolean;
     signupHintParam?: string;
+    extraParams?: Record<string, string>;
 }): string {
     const url = new URL(params.authorizeUrl);
     url.searchParams.set('response_type', 'code');
@@ -69,6 +70,13 @@ export function buildOAuthAuthorizeUrl(params: {
     url.searchParams.set('state', params.state);
     url.searchParams.set('code_challenge', params.codeChallenge);
     url.searchParams.set('code_challenge_method', 'S256');
+    if (params.extraParams) {
+        for (const [k, v] of Object.entries(params.extraParams)) {
+            if (k && /^[a-zA-Z0-9_.-]{1,64}$/.test(k) && !RESERVED_OAUTH_PARAMS.has(k.toLowerCase())) {
+                url.searchParams.set(k, v);
+            }
+        }
+    }
     if (params.signup) {
         const hint = params.signupHintParam || 'screen_hint=signup';
         const eqIdx = hint.indexOf('=');

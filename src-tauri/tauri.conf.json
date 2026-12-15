@@ -1,6 +1,6 @@
 {
     "productName": "OmniReader",
-    "version": "2.1.1",
+    "version": "2.1.2",
     "identifier": "com.crackrammer.omnireader",
     "build": {
         "frontendDist": "../dist",
@@ -17,6 +17,7 @@
                 "height": 800,
                 "resizable": true,
                 "decorations": true,
+                "dragDropEnabled": false,
                 "fullscreen": false,
                 "minWidth": 800,
                 "minHeight": 600

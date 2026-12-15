@@ -34,6 +34,7 @@ import {
     readerStore,
     removeAnnotationEntry,
     runReaderSearch,
+    setPdfNumPages,
     setPdfOutline,
     setPdfPageTexts,
     setReaderDrawerTab,
@@ -117,13 +118,13 @@ export function ReaderWorkspace() {
         activeDrawerTab,
         typographyOpen,
         settingsTab,
+        pdfNumPages,
         pdfPageTexts,
     } = useStore(readerStore);
 
     const rendererRef = useRef<RendererHandle | null>(null);
     const [pendingSelection, setPendingSelection] = useState<SelectionResolution | null>(null);
     const [annotationDialog, setAnnotationDialog] = useState<AnnotationDialogState>(null);
-    const [pdfNumPages, setPdfNumPages] = useState(0);
     const [pageMetrics, setPageMetrics] = useState<ReaderPageMetrics | null>(null);
     const [chromeVisible, setChromeVisible] = useState(true);
     const [ttsOpen, setTtsOpen] = useState(false);
@@ -1090,7 +1091,7 @@ export function ReaderWorkspace() {
                 {ttsOpen ? (
                     <div className="pointer-events-auto">
                         <TtsControlBar
-                            key={`${payload?.id ?? 'none'}:${currentLocator?.chapterIndex ?? 0}`}
+                            key={payload?.id ?? 'none'}
                             open
                             payload={payload}
                             chapterIndex={currentLocator?.chapterIndex ?? 0}

@@ -15,6 +15,12 @@ import {
     importLocalBackupSnapshot,
 } from '../../services/localBackup.ts';
 import {
+    checkForAppUpdate,
+    openReleasesUrl,
+    RELEASES_PAGE_URL,
+    type UpdateCheckResult,
+} from '../../services/updateChecker.ts';
+import {
     evictSyncedCloudCaches,
     getLocalStorageSummary,
     type LocalStorageSummary,
@@ -60,6 +66,7 @@ import type {
     ShelfColumns,
     ThemeMode,
 } from '../../types/index.ts';
+import { exportTextFile } from '../../utils/fileExport.ts';
 import { formatBytes } from '../../utils/format.ts';
 import { ReaderDisplaySettingsPanel } from '../reader/ReaderDisplaySettingsPanel.tsx';
 import { Badge } from '../ui/Badge.tsx';
@@ -67,9 +74,11 @@ import { Button } from '../ui/Button.tsx';
 import { ConfirmDialog } from '../ui/ConfirmDialog.tsx';
 import {
     IconBookOpen,
+    IconCheck,
     IconChevronLeft,
     IconDownload,
     IconFolder,
+    IconGlobe,
     IconServer,
     IconSunMoon,
     IconSync,
@@ -271,12 +280,20 @@ function SettingsModalInner({
     const [masterSecret, setMasterSecret] = useState('');
     const [bearerToken, setBearerToken] = useState('');
     const [deviceName, setDeviceName] = useState(sync.deviceName);
+    const [syncDeviceNameDraft, setSyncDeviceNameDraft] = useState(sync.deviceName);
     const [persistWeb, setPersistWeb] = useState(true);
     const [busy, setBusy] = useState(false);
     const [oauthWaiting, setOauthWaiting] = useState(false);
     const [removeTarget, setRemoveTarget] = useState<BookSourceConfig | null>(null);
     const [confirmClearCache, setConfirmClearCache] = useState(false);
     const [storageSummary, setStorageSummary] = useState<LocalStorageSummary | null>(null);
+    const [checkingUpdate, setCheckingUpdate] = useState(false);
+    const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
+    const [updateError, setUpdateError] = useState<string | null>(null);
+
+    useEffect(() => {
+        setSyncDeviceNameDraft(sync.deviceName);
+    }, [sync.deviceName]);
 
     // Self-service scoped token manager state (for signed-in Citadel / primary-account sources)
     const [tokenManagerSourceId, setTokenManagerSourceId] = useState<string | null>(null);
@@ -526,6 +543,8 @@ function SettingsModalInner({
         }
         setTokenManagerSourceId(sourceId);
         setMintedPersonalToken(null);
+        setPersonalTokens([]);
+        setTokenSourceLibraries([]);
         setNewTokenLibIds([]);
         setTokenBusy(true);
         try {
@@ -624,20 +643,59 @@ function SettingsModalInner({
         try {
             const snapshot = await exportLocalBackupSnapshot();
             const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-            const blob = new Blob([JSON.stringify(snapshot, null, 2)], {
-                type: 'application/json',
-            });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = `omnireader-backup-${stamp}.json`;
-            a.click();
-            setTimeout(() => URL.revokeObjectURL(url), 1000);
-            pushToast(t('settings.backupExported'), 'success');
+            const outcome = await exportTextFile(
+                `omnireader-backup-${stamp}.json`,
+                JSON.stringify(snapshot, null, 2),
+                'application/json',
+            );
+            if (outcome === 'cancelled') return;
+            pushToast(
+                outcome === 'copied' ? t('common.copied') : t('settings.backupExported'),
+                'success',
+            );
         } catch (err) {
             pushToast(describeError(err, 'Backup export failed'), 'error');
         } finally {
             setBusy(false);
+        }
+    };
+
+    const handleCommitSyncDeviceName = async () => {
+        const trimmed = syncDeviceNameDraft.trim();
+        if (!trimmed) {
+            setSyncDeviceNameDraft(sync.deviceName);
+            return;
+        }
+        if (trimmed !== sync.deviceName) {
+            await updateSyncPreferences({ deviceName: trimmed });
+        }
+    };
+
+    const handleCheckUpdates = async () => {
+        setCheckingUpdate(true);
+        setUpdateError(null);
+        try {
+            const res = await checkForAppUpdate(APP_VERSION);
+            setUpdateResult(res);
+            if (res.status === 'update-available') {
+                pushToast(t('settings.updateAvailable', { version: res.latestVersion }), 'info');
+            } else {
+                pushToast(t('settings.updateUpToDate', { version: res.currentVersion }), 'success');
+            }
+        } catch (err) {
+            const reason = describeError(err, 'Network error');
+            setUpdateError(reason);
+            pushToast(t('settings.updateCheckFailed', { reason }), 'error');
+        } finally {
+            setCheckingUpdate(false);
+        }
+    };
+
+    const handleOpenReleases = async (url: string = RELEASES_PAGE_URL) => {
+        try {
+            await openReleasesUrl(url);
+        } catch (err) {
+            pushToast(describeError(err, 'Failed to open releases page'), 'error');
         }
     };
 
@@ -1741,12 +1799,21 @@ function SettingsModalInner({
                                                         </span>
                                                         <input
                                                             type="text"
-                                                            value={sync.deviceName}
+                                                            value={syncDeviceNameDraft}
                                                             onChange={e =>
-                                                                void updateSyncPreferences({
-                                                                    deviceName: e.target.value,
-                                                                })
+                                                                setSyncDeviceNameDraft(
+                                                                    e.target.value,
+                                                                )
                                                             }
+                                                            onBlur={() =>
+                                                                void handleCommitSyncDeviceName()
+                                                            }
+                                                            onKeyDown={e => {
+                                                                if (e.key === 'Enter') {
+                                                                    e.currentTarget.blur();
+                                                                }
+                                                            }}
+                                                            data-testid="settings-device-name-input"
                                                             className="h-9 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-sm text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
                                                         />
                                                     </label>
@@ -1939,20 +2006,145 @@ function SettingsModalInner({
                                         </div>
                                     </SettingsCard>
 
-                                    <section
-                                        data-testid="settings-about-section"
-                                        className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-4 flex items-center justify-between gap-3"
+                                    <SettingsCard
+                                        title={t('settings.aboutTitle')}
+                                        testId="settings-about-section"
+                                        trailing={<Badge tone="accent">v{APP_VERSION}</Badge>}
                                     >
-                                        <div className="min-w-0">
-                                            <div className="text-sm font-semibold text-[var(--text-primary)]">
-                                                {t('app.brand')}
+                                        <div className="flex flex-col gap-3">
+                                            <div className="min-w-0">
+                                                <div className="text-sm font-semibold text-[var(--text-primary)]">
+                                                    {t('app.brand')}
+                                                </div>
+                                                <div className="text-xs text-[var(--text-muted)] mt-0.5 truncate">
+                                                    {t('app.subtitle')} · com.crackrammer.omnireader
+                                                </div>
                                             </div>
-                                            <div className="text-xs text-[var(--text-muted)] mt-0.5 truncate">
-                                                {t('app.subtitle')} · com.crackrammer.omnireader
+
+                                            <div className="flex flex-wrap items-center gap-2">
+                                                <Button
+                                                    size="sm"
+                                                    variant="secondary"
+                                                    disabled={checkingUpdate}
+                                                    onClick={() => void handleCheckUpdates()}
+                                                    data-testid="check-updates-btn"
+                                                >
+                                                    <IconSync
+                                                        size={14}
+                                                        className={
+                                                            checkingUpdate ? 'animate-spin' : ''
+                                                        }
+                                                    />
+                                                    {checkingUpdate
+                                                        ? t('settings.checkingUpdates')
+                                                        : t('settings.checkUpdates')}
+                                                </Button>
+                                                <Button
+                                                    size="sm"
+                                                    variant="secondary"
+                                                    onClick={() =>
+                                                        void handleOpenReleases(RELEASES_PAGE_URL)
+                                                    }
+                                                    data-testid="open-releases-btn"
+                                                >
+                                                    <IconGlobe size={14} />
+                                                    {t('settings.viewReleases')}
+                                                </Button>
                                             </div>
+
+                                            {updateResult ? (
+                                                <div
+                                                    data-testid="update-check-result"
+                                                    data-update-status={updateResult.status}
+                                                    className={
+                                                        updateResult.status === 'update-available'
+                                                            ? 'rounded-xl border border-[var(--accent)]/40 bg-[var(--accent-soft)] p-3 flex flex-col gap-2 text-xs'
+                                                            : 'rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-3 flex items-center justify-between gap-2 text-xs'
+                                                    }
+                                                >
+                                                    {updateResult.status === 'update-available' ? (
+                                                        <>
+                                                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                                                <span className="font-semibold text-[var(--text-primary)]">
+                                                                    {t('settings.updateAvailable', {
+                                                                        version:
+                                                                            updateResult.latestVersion,
+                                                                    })}
+                                                                </span>
+                                                                {updateResult.publishedAt ? (
+                                                                    <span className="text-[11px] text-[var(--text-muted)]">
+                                                                        {t(
+                                                                            'settings.updatePublishedAt',
+                                                                            {
+                                                                                date: new Date(
+                                                                                    updateResult.publishedAt,
+                                                                                ).toLocaleDateString(),
+                                                                            },
+                                                                        )}
+                                                                    </span>
+                                                                ) : null}
+                                                            </div>
+                                                            {updateResult.notesPreview ? (
+                                                                <p className="m-0 text-[var(--text-secondary)] whitespace-pre-line leading-relaxed">
+                                                                    {updateResult.notesPreview}
+                                                                </p>
+                                                            ) : null}
+                                                            <div className="pt-0.5">
+                                                                <Button
+                                                                    size="sm"
+                                                                    variant="primary"
+                                                                    onClick={() =>
+                                                                        void handleOpenReleases(
+                                                                            updateResult.releaseUrl,
+                                                                        )
+                                                                    }
+                                                                    data-testid="download-update-btn"
+                                                                >
+                                                                    <IconDownload size={14} />
+                                                                    {t('settings.openReleaseNotes')}
+                                                                </Button>
+                                                            </div>
+                                                        </>
+                                                    ) : (
+                                                        <>
+                                                            <span className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)]">
+                                                                <IconCheck
+                                                                    size={14}
+                                                                    className="text-[var(--accent)] shrink-0"
+                                                                />
+                                                                {t('settings.updateUpToDate', {
+                                                                    version:
+                                                                        updateResult.currentVersion,
+                                                                })}
+                                                            </span>
+                                                            <button
+                                                                type="button"
+                                                                onClick={() =>
+                                                                    void handleOpenReleases(
+                                                                        updateResult.releaseUrl,
+                                                                    )
+                                                                }
+                                                                className="text-[var(--accent)] hover:underline cursor-pointer shrink-0"
+                                                            >
+                                                                {t('settings.viewReleases')}
+                                                            </button>
+                                                        </>
+                                                    )}
+                                                </div>
+                                            ) : null}
+
+                                            {updateError ? (
+                                                <div
+                                                    data-testid="update-check-error"
+                                                    className="text-xs text-[var(--danger)]"
+                                                >
+                                                    {t('settings.updateCheckFailed', {
+                                                        reason: updateError,
+                                                    })}
+                                                </div>
+                                            ) : null}
                                         </div>
-                                        <Badge tone="accent">v{APP_VERSION}</Badge>
-                                    </section>
+                                    </SettingsCard>
                                 </>
                             ) : null}
                         </div>

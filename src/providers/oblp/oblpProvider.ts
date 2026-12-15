@@ -340,6 +340,7 @@ export class OblpV1Provider implements CatalogProvider, SyncProvider {
             const rawText = await res.text().catch(() => '');
             const err = parseProtocolError(res.status, rawText, res.headers.get('Retry-After'));
             if (res.status === 401 && !overrideToken && !skipAuth) {
+                this.config = { ...this.config, sessionExpired: true };
                 this.callbacks.onUnauthorized?.(this.config.id);
             }
             throw err;
@@ -748,12 +749,15 @@ export class OblpV1Provider implements CatalogProvider, SyncProvider {
         return readBoundedResponseBytes(res, MAX_DOWNLOAD_BYTES, onProgress);
     }
 
+    private disposed = false;
+
     private touchCoverCache(remoteId: string, entry: { key: string; url: string }): void {
         if (this.coverCache.has(remoteId)) {
             this.coverCache.delete(remoteId);
         }
         this.coverCache.set(remoteId, entry);
-        while (this.coverCache.size > MAX_COVER_CACHE_ENTRIES) {
+        // Keep a generous cache window (512) so mounted covers during large-catalog scrolling aren't revoked underneath <img>
+        while (this.coverCache.size > Math.max(MAX_COVER_CACHE_ENTRIES, 512)) {
             const oldestKey = this.coverCache.keys().next().value;
             if (!oldestKey) break;
             const oldest = this.coverCache.get(oldestKey);
@@ -818,7 +822,12 @@ export class OblpV1Provider implements CatalogProvider, SyncProvider {
                 const safeCopy = new Uint8Array(bytes.byteLength);
                 safeCopy.set(bytes);
                 const blob = new Blob([safeCopy], { type: contentType });
+                if (this.disposed) return null;
                 const objUrl = URL.createObjectURL(blob);
+                if (this.disposed) {
+                    URL.revokeObjectURL(objUrl);
+                    return null;
+                }
                 const prev = this.coverCache.get(remoteId);
                 if (prev) URL.revokeObjectURL(prev.url);
                 this.touchCoverCache(remoteId, { key: cacheKey, url: objUrl });
@@ -871,6 +880,7 @@ export class OblpV1Provider implements CatalogProvider, SyncProvider {
     }
 
     dispose(): void {
+        this.disposed = true;
         this.clearCoverCache();
     }
 }

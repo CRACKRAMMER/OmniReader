@@ -138,7 +138,7 @@ export const TxtRenderer = forwardRef<
     const topSentinelRef = useRef<HTMLDivElement | null>(null);
     const bottomSentinelRef = useRef<HTMLDivElement | null>(null);
     const chapterRefs = useRef<Map<number, HTMLElement>>(new Map());
-    const lastNavNonce = useRef<number>(-1);
+    const lastNavNonce = useRef<number>(navigationCommand?.nonce ?? -1);
     const localSeekNonceRef = useRef<number>(1000);
     const lastAppliedScrollSeekKeyRef = useRef<string>('');
     const programmaticSeekUntilRef = useRef<number>(0);
@@ -522,9 +522,8 @@ export const TxtRenderer = forwardRef<
 
         const scrollSeekKey = `${seekState.nonce}:${seekState.targetChapter ?? 0}:${isPaginated}:${useInfiniteStream}:${isVerticalRtl}`;
         if (lastAppliedScrollSeekKeyRef.current === scrollSeekKey) return;
-        lastAppliedScrollSeekKeyRef.current = scrollSeekKey;
 
-        programmaticSeekUntilRef.current = Date.now() + 260;
+        programmaticSeekUntilRef.current = Date.now() + 220;
 
         const raf = requestAnimationFrame(() => {
             const targetCh = seekState.targetChapter ?? 0;
@@ -532,6 +531,11 @@ export const TxtRenderer = forwardRef<
                 ? chapterRefs.current.get(targetCh) ?? proseRef.current
                 : proseRef.current;
             if (!targetRoot) return;
+            lastAppliedScrollSeekKeyRef.current = scrollSeekKey;
+            programmaticSeekUntilRef.current = Math.max(
+                programmaticSeekUntilRef.current,
+                Date.now() + 90,
+            );
 
             const hasBlockTarget =
                 seekState.blockIndex !== undefined &&
@@ -595,7 +599,7 @@ export const TxtRenderer = forwardRef<
     }, [isPaginated, useInfiniteStream, isVerticalRtl, totalChapters, seekState]);
 
     // Apply 4-color highlights cleanly per chapter section
-    useEffect(() => {
+    useLayoutEffect(() => {
         if (useInfiniteStream) {
             const sections = Array.from(chapterRefs.current.entries());
             for (const [chIdx, secEl] of sections) {
@@ -679,8 +683,10 @@ export const TxtRenderer = forwardRef<
 
     const handleScroll = useCallback(() => {
         if (isPaginated || scrollRafRef.current !== null) return;
+        if (Date.now() < programmaticSeekUntilRef.current) return;
         scrollRafRef.current = requestAnimationFrame(() => {
             scrollRafRef.current = null;
+            if (Date.now() < programmaticSeekUntilRef.current) return;
             const container = scrollRef.current;
             if (!container) return;
 
@@ -846,15 +852,19 @@ export const TxtRenderer = forwardRef<
         const el = scrollRef.current;
         if (!el) return;
         if (isVerticalRtl) {
-            if (Math.abs(el.scrollLeft) > 40) {
+            if (Math.abs(el.scrollLeft) > 4) {
                 el.scrollBy({ left: el.clientWidth * 0.85, behavior: 'smooth' });
             } else if (safeIndex > 0) {
                 goToChapter(safeIndex - 1, 0.99);
+            } else if (el.scrollLeft !== 0) {
+                el.scrollTo({ left: 0, behavior: 'smooth' });
             }
-        } else if (el.scrollTop > 40) {
+        } else if (el.scrollTop > 4) {
             el.scrollBy({ top: -el.clientHeight * 0.85, behavior: 'smooth' });
         } else if (safeIndex > 0) {
             goToChapter(safeIndex - 1, 0.99);
+        } else if (el.scrollTop > 0) {
+            el.scrollTo({ top: 0, behavior: 'smooth' });
         }
     }, [isPaginated, isVerticalRtl, safeIndex, goToChapter]);
 
@@ -866,15 +876,23 @@ export const TxtRenderer = forwardRef<
         const el = scrollRef.current;
         if (!el) return;
         if (isVerticalRtl) {
-            if (Math.abs(el.scrollLeft) + el.clientWidth < el.scrollWidth - 40) {
+            const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth);
+            if (Math.abs(el.scrollLeft) < maxScroll - 4) {
                 el.scrollBy({ left: -el.clientWidth * 0.85, behavior: 'smooth' });
             } else if (safeIndex < chapters.length - 1) {
                 goToChapter(safeIndex + 1, 0);
+            } else if (Math.abs(el.scrollLeft) < maxScroll) {
+                el.scrollTo({ left: -maxScroll, behavior: 'smooth' });
             }
-        } else if (el.scrollTop + el.clientHeight < el.scrollHeight - 40) {
-            el.scrollBy({ top: el.clientHeight * 0.85, behavior: 'smooth' });
-        } else if (safeIndex < chapters.length - 1) {
-            goToChapter(safeIndex + 1, 0);
+        } else {
+            const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+            if (el.scrollTop < maxScroll - 4) {
+                el.scrollBy({ top: el.clientHeight * 0.85, behavior: 'smooth' });
+            } else if (safeIndex < chapters.length - 1) {
+                goToChapter(safeIndex + 1, 0);
+            } else if (el.scrollTop < maxScroll) {
+                el.scrollTo({ top: maxScroll, behavior: 'smooth' });
+            }
         }
     }, [isPaginated, isVerticalRtl, safeIndex, chapters.length, goToChapter]);
 
@@ -1013,7 +1031,7 @@ export const TxtRenderer = forwardRef<
         paddingLeft: `${marginLeft}px`,
         paddingRight: `${marginRight}px`,
         transform:
-            !isVerticalRtl && Math.abs(fontScaleX - 1) > 0.005
+            !isPaginated && !isVerticalRtl && Math.abs(fontScaleX - 1) > 0.005
                 ? `scaleX(${fontScaleX})`
                 : undefined,
         transformOrigin: 'top center',
@@ -1064,6 +1082,7 @@ export const TxtRenderer = forwardRef<
 
     const singleChapterProseNode = (
         <div
+            key={`${chapter.index}:${textScript}:${scriptRevision}:${isVerticalRtl}`}
             ref={proseRef}
             onMouseUp={emitCurrentSelection}
             onTouchStart={e => handleParagraphTouchStart(e, safeIndex)}
@@ -1073,7 +1092,7 @@ export const TxtRenderer = forwardRef<
                 setTimeout(emitCurrentSelection, 50);
             }}
             onTouchCancel={cancelParagraphLongPress}
-            onClick={handleContainerClick}
+            onClick={isPaginated ? handleContainerClick : undefined}
             data-testid="txt-reader-content"
             data-writing-direction={writingDirection}
             data-text-script={textScript}
@@ -1134,7 +1153,7 @@ export const TxtRenderer = forwardRef<
         for (let i = s; i <= e; i++) visibleInfiniteIndices.push(i);
     }
 
-    const layoutKey = `${textScript}:${scriptRevision}:${preferences.fontSize}:${fontWeight}:${fontScaleX}:${letterSpacing}:${preferences.lineHeight}:${marginTop}:${marginBottom}:${marginLeft}:${marginRight}:${preferences.paragraphSpacing}`;
+    const layoutKey = `${textScript}:${scriptRevision}:${safeFontFamily}:${preferences.fontSize}:${fontWeight}:${fontScaleX}:${letterSpacing}:${preferences.lineHeight}:${preferences.textIndent}:${marginTop}:${marginBottom}:${marginLeft}:${marginRight}:${preferences.paragraphSpacing}:${scopedCss}`;
 
     return (
         <div className="relative flex-1 min-h-0 flex flex-col">
@@ -1201,7 +1220,7 @@ export const TxtRenderer = forwardRef<
                             if (!ch) return null;
                             return (
                                 <section
-                                    key={ch.index}
+                                    key={`${ch.index}:${textScript}:${scriptRevision}`}
                                     data-chapter-index={chIdx}
                                     ref={el => {
                                         if (el) chapterRefs.current.set(chIdx, el);
@@ -1232,6 +1251,7 @@ export const TxtRenderer = forwardRef<
                 <div
                     ref={scrollRef}
                     onScroll={handleScroll}
+                    onClick={handleContainerClick}
                     onTouchStart={e => {
                         const container = scrollRef.current;
                         if (!container || e.touches.length !== 1) {

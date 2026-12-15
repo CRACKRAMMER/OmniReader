@@ -116,12 +116,33 @@ export function computeTocChapterMetrics(
             return counts;
         };
 
-        for (const item of flat) {
-            const counts = getCounts(item.locator.chapterIndex);
+        const sortedTxt = [...flat].sort(
+            (a, b) => a.locator.chapterIndex - b.locator.chapterIndex,
+        );
+        for (let i = 0; i < sortedTxt.length; i++) {
+            const item = sortedTxt[i];
+            const startIdx = Math.max(0, item.locator.chapterIndex);
+            let endIdx = payload.txtChapters.length;
+            for (let j = i + 1; j < sortedTxt.length; j++) {
+                if (sortedTxt[j].locator.chapterIndex > startIdx) {
+                    endIdx = sortedTxt[j].locator.chapterIndex;
+                    break;
+                }
+            }
+            let total = 0;
+            let cjkCount = 0;
+            let latinWords = 0;
+            for (let sliceIdx = startIdx; sliceIdx < endIdx; sliceIdx++) {
+                const c = getCounts(sliceIdx);
+                total += c.total;
+                cjkCount += c.cjkCount;
+                latinWords += c.latinWords;
+            }
+            const isCjkDominant = cjkCount >= latinWords;
             result.set(item.id, {
-                units: counts.total,
-                isCjkDominant: counts.isCjkDominant,
-                readingMinutes: estimateReadingMinutes(counts.total, counts.isCjkDominant),
+                units: total,
+                isCjkDominant,
+                readingMinutes: estimateReadingMinutes(total, isCjkDominant),
                 percentage: item.locator.percentage,
             });
         }
@@ -141,12 +162,33 @@ export function computeTocChapterMetrics(
             return counts;
         };
 
-        for (const item of flat) {
-            const counts = getCounts(item.locator.chapterIndex);
+        const sortedEpub = [...flat].sort(
+            (a, b) => a.locator.chapterIndex - b.locator.chapterIndex,
+        );
+        for (let i = 0; i < sortedEpub.length; i++) {
+            const item = sortedEpub[i];
+            const startIdx = Math.max(0, item.locator.chapterIndex);
+            let endIdx = payload.epubChapters.length;
+            for (let j = i + 1; j < sortedEpub.length; j++) {
+                if (sortedEpub[j].locator.chapterIndex > startIdx) {
+                    endIdx = sortedEpub[j].locator.chapterIndex;
+                    break;
+                }
+            }
+            let total = 0;
+            let cjkCount = 0;
+            let latinWords = 0;
+            for (let sliceIdx = startIdx; sliceIdx < endIdx; sliceIdx++) {
+                const c = getCounts(sliceIdx);
+                total += c.total;
+                cjkCount += c.cjkCount;
+                latinWords += c.latinWords;
+            }
+            const isCjkDominant = cjkCount >= latinWords;
             result.set(item.id, {
-                units: counts.total,
-                isCjkDominant: counts.isCjkDominant,
-                readingMinutes: estimateReadingMinutes(counts.total, counts.isCjkDominant),
+                units: total,
+                isCjkDominant,
+                readingMinutes: estimateReadingMinutes(total, isCjkDominant),
                 percentage: item.locator.percentage,
             });
         }
@@ -190,7 +232,7 @@ export function computeTocChapterMetrics(
     for (let i = 0; i < sortedPdf.length; i++) {
         const item = sortedPdf[i];
         const startPage = Math.max(0, item.locator.chapterIndex);
-        let endPage = startPage + 1;
+        let endPage = Math.max(startPage + 1, pdfPageTexts.length);
         for (let j = i + 1; j < sortedPdf.length; j++) {
             if (sortedPdf[j].locator.chapterIndex > startPage) {
                 endPage = sortedPdf[j].locator.chapterIndex;

@@ -127,10 +127,19 @@ async fn await_oauth_callback(
         };
 
         let mut buf = [0u8; 8192];
-        let bytes_read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
-            .await
-            .unwrap_or(Ok(0))
-            .unwrap_or(0);
+        let bytes_read = tokio::select! {
+            _ = &mut deadline => {
+                let _ = stream.shutdown().await;
+                return None;
+            }
+            _ = &mut cancel_rx => {
+                let _ = stream.shutdown().await;
+                return None;
+            }
+            read_res = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf)) => {
+                read_res.unwrap_or(Ok(0)).unwrap_or(0)
+            }
+        };
 
         if bytes_read == 0 {
             let _ = stream.shutdown().await;

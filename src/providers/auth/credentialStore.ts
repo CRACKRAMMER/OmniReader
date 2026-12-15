@@ -1,9 +1,10 @@
 import type { BookSourceConfig, SourceCredentialEntry } from '../../types/index.ts';
-import { deleteKv, getKv, setKv } from '../../storage/repositories.ts';
+import { getKv, setKv } from '../../storage/repositories.ts';
 import { isTauriRuntime } from '../runtime.ts';
 
 const SOURCES_KV_KEY = 'book_sources_v1';
 const ACTIVE_SYNC_KV_KEY = 'active_sync_source_id_v1';
+export const ACTIVE_SYNC_DISABLED_SENTINEL = '__none__';
 const WEB_PERSISTED_CREDS_KV_KEY = 'source_credentials_v1';
 const WEB_SESSION_CREDS_KEY = 'omnireader_source_tokens_v1';
 
@@ -52,16 +53,27 @@ export async function saveBookSources(sources: BookSourceConfig[]): Promise<void
     await setKv(SOURCES_KV_KEY, sources);
 }
 
-export async function loadActiveSyncSourceId(): Promise<string | null> {
+export async function loadActiveSyncSourceId(): Promise<string | null | undefined> {
     const saved = await getKv<string | null>(ACTIVE_SYNC_KV_KEY);
-    return typeof saved === 'string' && saved.trim() ? saved : null;
+    if (saved === ACTIVE_SYNC_DISABLED_SENTINEL) return null;
+    if (typeof saved === 'string' && saved.trim()) return saved;
+    return undefined;
 }
 
 export async function saveActiveSyncSourceId(sourceId: string | null): Promise<void> {
     if (!sourceId) {
-        await deleteKv(ACTIVE_SYNC_KV_KEY);
+        await setKv(ACTIVE_SYNC_KV_KEY, ACTIVE_SYNC_DISABLED_SENTINEL);
     } else {
         await setKv(ACTIVE_SYNC_KV_KEY, sourceId);
+    }
+    if (isTauriRuntime()) {
+        try {
+            await tauriInvoke<TauriCredentialsSnapshot>('set_active_sync_source', {
+                sourceId: sourceId ?? null,
+            });
+        } catch {
+            // Older/mock runtimes without the command still persist via IndexedDB sentinel
+        }
     }
 }
 

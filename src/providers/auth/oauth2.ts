@@ -1,4 +1,4 @@
-import type { BookSourceConfig, ProtocolCapability } from '../../types/index.ts';
+import type { BookSourceAuthScope, BookSourceConfig, ProtocolCapability } from '../../types/index.ts';
 import { assertHttpUrl, parseHttpUrl } from '../../utils/urlSafety.ts';
 import { isAndroidRuntime, isTauriRuntime } from '../runtime.ts';
 import { ProtocolApiError } from '../types.ts';
@@ -30,6 +30,7 @@ export interface PendingWebOAuthState {
     adminConsoleUrl: string | null;
     capabilities: ProtocolCapability[];
     oauthConfig: NonNullable<BookSourceConfig['oauthConfig']>;
+    authScope?: BookSourceAuthScope;
     persistWebSession: boolean;
     codeVerifier: string;
     state: string;
@@ -226,8 +227,10 @@ export async function startWebOAuthRedirect(params: {
     adminConsoleUrl: string | null;
     capabilities: ProtocolCapability[];
     oauthConfig: NonNullable<BookSourceConfig['oauthConfig']>;
+    authScope?: BookSourceAuthScope;
     persistWebSession: boolean;
     signup?: boolean;
+    extraAuthorizeParams?: Record<string, string>;
 }): Promise<string> {
     const safeAuthorizeBase = assertHttpUrl(params.oauthConfig.authorizeUrl, 'OAuth authorize_url');
     assertHttpUrl(params.oauthConfig.tokenUrl, 'OAuth token_url');
@@ -243,6 +246,7 @@ export async function startWebOAuthRedirect(params: {
         codeChallenge: pkce.codeChallenge,
         signup: params.signup,
         signupHintParam: params.oauthConfig.signupHintParam,
+        extraParams: params.extraAuthorizeParams,
     });
 
     savePendingWebOAuth({
@@ -253,6 +257,7 @@ export async function startWebOAuthRedirect(params: {
         adminConsoleUrl: params.adminConsoleUrl,
         capabilities: params.capabilities,
         oauthConfig: params.oauthConfig,
+        authScope: params.authScope,
         persistWebSession: params.persistWebSession,
         codeVerifier: pkce.codeVerifier,
         state: pkce.state,
@@ -281,6 +286,17 @@ export async function consumeWebOAuthCallbackIfPresent(
     if (!pending) return null;
 
     const parsed = parseOAuthCallbackUrl(currentUrl.toString());
+    // If another OAuth flow (e.g. Google Drive) owns this callback state, leave URL untouched for it.
+    if (parsed.state && parsed.state !== pending.state) {
+        if (
+            !Number.isFinite(pending.createdAt) ||
+            Date.now() - pending.createdAt > PENDING_OAUTH_TTL_MS
+        ) {
+            savePendingWebOAuth(null);
+        }
+        return null;
+    }
+
     savePendingWebOAuth(null);
 
     // Strip OAuth code & state from the browser history immediately.
@@ -340,6 +356,7 @@ export async function cancelNativeOAuthFlow(): Promise<void> {
 export async function runNativeOAuthFlow(params: {
     oauthConfig: NonNullable<BookSourceConfig['oauthConfig']>;
     signup?: boolean;
+    extraAuthorizeParams?: Record<string, string>;
     timeoutMs?: number;
     fetchImpl?: typeof fetch;
 }): Promise<OAuthTokenResult> {
@@ -380,6 +397,7 @@ export async function runNativeOAuthFlow(params: {
         codeChallenge: pkce.codeChallenge,
         signup: params.signup,
         signupHintParam: params.oauthConfig.signupHintParam,
+        extraParams: params.extraAuthorizeParams,
     });
 
     const timeoutMs = params.timeoutMs ?? 180_000;
@@ -413,6 +431,9 @@ export async function runNativeOAuthFlow(params: {
         const fail = (err: Error) => {
             if (settled) return;
             settled = true;
+            if (!isAndroid) {
+                void invoke<void>('cancel_oauth_loopback').catch(() => {});
+            }
             cleanup();
             reject(err);
         };

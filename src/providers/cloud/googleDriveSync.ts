@@ -66,6 +66,10 @@ export async function startGoogleDriveAuth(
                 clientId: trimmed,
                 scopes: GOOGLE_SCOPES,
             },
+            extraAuthorizeParams: {
+                access_type: 'offline',
+                prompt: 'consent',
+            },
         });
     }
 
@@ -116,8 +120,17 @@ export async function consumePendingWebGoogleDriveCallback(): Promise<{
         return null;
     }
 
-    sessionStorage.removeItem(PENDING_GDRIVE_OAUTH_KEY);
     const parsed = parseOAuthCallbackUrl(window.location.href);
+
+    // If another OAuth flow (e.g. OBLP) owns this callback state, leave URL untouched for it.
+    if (parsed.state && parsed.state !== pending.state) {
+        if (Date.now() - pending.createdAt > PENDING_OAUTH_TTL_MS) {
+            sessionStorage.removeItem(PENDING_GDRIVE_OAUTH_KEY);
+        }
+        return null;
+    }
+
+    sessionStorage.removeItem(PENDING_GDRIVE_OAUTH_KEY);
     window.history.replaceState({}, document.title, '/');
 
     if (Date.now() - pending.createdAt > PENDING_OAUTH_TTL_MS) {
@@ -428,14 +441,15 @@ export async function syncWithGoogleDrive(params: {
             books: {},
         };
         if (indexFileId) {
+            // Keep transport/HTTP download errors outside JSON-parse fallback so transient errors never wipe remoteIndex
+            const raw = await downloadDriveFile(accessToken, indexFileId, params.fetchImpl);
             try {
-                const raw = await downloadDriveFile(accessToken, indexFileId, params.fetchImpl);
                 const parsed = JSON.parse(new TextDecoder().decode(raw)) as CloudBookIndexFile;
                 if (parsed?.books && typeof parsed.books === 'object') {
                     remoteIndex = parsed;
                 }
             } catch {
-                // Ignore corrupt index
+                // Ignore corrupt index JSON
             }
         }
 
@@ -445,76 +459,78 @@ export async function syncWithGoogleDrive(params: {
         );
 
         let indexChanged = false;
-        for (const [hash, meta] of localByHash.entries()) {
-            if (remoteIndex.books[hash]) continue;
-            const orig = await getOriginalBookBytes(meta.id);
-            if (!orig) continue;
-            const remoteName = `${hash}.${meta.format}`;
-            const driveFileId = await upsertDriveFile(
-                accessToken,
-                {
-                    name: remoteName,
-                    parentId: booksFolderId,
-                    mimeType: orig.mime || 'application/octet-stream',
-                    bytes: orig.bytes,
-                },
-                params.fetchImpl,
-            );
-            remoteIndex.books[hash] = {
-                bookId: meta.id,
-                contentHash: hash,
-                format: meta.format,
-                filename: meta.filename,
-                title: meta.title,
-                size: orig.bytes.byteLength,
-                updatedAt: meta.updatedAt,
-                remoteName,
-                driveFileId,
-            };
-            uploadedBooks++;
-            indexChanged = true;
-        }
-
-        for (const [hash, entry] of Object.entries(remoteIndex.books)) {
-            if (localByHash.has(hash)) continue;
-            const fid =
-                entry.driveFileId ??
-                (await findDriveItem(
+        try {
+            for (const [hash, meta] of localByHash.entries()) {
+                if (remoteIndex.books[hash]) continue;
+                const orig = await getOriginalBookBytes(meta.id);
+                if (!orig) continue;
+                const remoteName = `${hash}.${meta.format}`;
+                const driveFileId = await upsertDriveFile(
                     accessToken,
-                    entry.remoteName,
-                    { parentId: booksFolderId },
+                    {
+                        name: remoteName,
+                        parentId: booksFolderId,
+                        mimeType: orig.mime || 'application/octet-stream',
+                        bytes: orig.bytes,
+                    },
                     params.fetchImpl,
-                ));
-            if (!fid) continue;
-            const bytes = await downloadDriveFile(accessToken, fid, params.fetchImpl);
-            if (bytes.byteLength > 0) {
-                const expectedHash = (entry.contentHash || hash || '').trim().toLowerCase();
-                if (!/^[a-f0-9]{64}$/.test(expectedHash) || sha256Hex(bytes) !== expectedHash) {
-                    continue;
-                }
-                const safeFilename = sanitizeCloudBookFilename(entry.filename, entry.format);
-                try {
-                    await importBytesAsBook(bytes, safeFilename);
-                    downloadedBooks++;
-                } catch {
-                    // Skip corrupted/unparseable book without miscounting download
+                );
+                remoteIndex.books[hash] = {
+                    bookId: meta.id,
+                    contentHash: hash,
+                    format: meta.format,
+                    filename: meta.filename,
+                    title: meta.title,
+                    size: orig.bytes.byteLength,
+                    updatedAt: meta.updatedAt,
+                    remoteName,
+                    driveFileId,
+                };
+                uploadedBooks++;
+                indexChanged = true;
+            }
+
+            for (const [hash, entry] of Object.entries(remoteIndex.books)) {
+                if (localByHash.has(hash)) continue;
+                const fid =
+                    entry.driveFileId ??
+                    (await findDriveItem(
+                        accessToken,
+                        entry.remoteName,
+                        { parentId: booksFolderId },
+                        params.fetchImpl,
+                    ));
+                if (!fid) continue;
+                const bytes = await downloadDriveFile(accessToken, fid, params.fetchImpl);
+                if (bytes.byteLength > 0) {
+                    const expectedHash = (entry.contentHash || hash || '').trim().toLowerCase();
+                    if (!/^[a-f0-9]{64}$/.test(expectedHash) || sha256Hex(bytes) !== expectedHash) {
+                        continue;
+                    }
+                    const safeFilename = sanitizeCloudBookFilename(entry.filename, entry.format);
+                    try {
+                        await importBytesAsBook(bytes, safeFilename);
+                        downloadedBooks++;
+                    } catch {
+                        // Skip corrupted/unparseable book without miscounting download
+                    }
                 }
             }
-        }
-
-        if (indexChanged) {
-            remoteIndex.updated_at = Date.now();
-            await upsertDriveFile(
-                accessToken,
-                {
-                    existingId: indexFileId,
-                    name: 'index.json',
-                    parentId: booksFolderId,
-                    mimeType: 'application/json',
-                    bytes: utf8ToBytes(JSON.stringify(remoteIndex, null, 2)),
-                },
-                params.fetchImpl,
-            );
+        } finally {
+            if (indexChanged) {
+                remoteIndex.updated_at = Date.now();
+                await upsertDriveFile(
+                    accessToken,
+                    {
+                        existingId: indexFileId,
+                        name: 'index.json',
+                        parentId: booksFolderId,
+                        mimeType: 'application/json',
+                        bytes: utf8ToBytes(JSON.stringify(remoteIndex, null, 2)),
+                    },
+                    params.fetchImpl,
+                );
+            }
         }
     }
 

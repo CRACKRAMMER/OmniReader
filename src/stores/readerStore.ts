@@ -77,6 +77,7 @@ export interface ReaderState {
     preferences: ReaderPreferences;
     importedFonts: ImportedFont[];
     pdfOutline: TocItem[];
+    pdfNumPages: number;
     pdfPageTexts: string[];
     activeDrawerTab: ReaderDrawerTab;
     typographyOpen: boolean;
@@ -101,6 +102,7 @@ export const readerStore = createStore<ReaderState>({
     preferences: DEFAULT_READER_PREFERENCES,
     importedFonts: [],
     pdfOutline: [],
+    pdfNumPages: 0,
     pdfPageTexts: [],
     activeDrawerTab: null,
     typographyOpen: false,
@@ -165,33 +167,42 @@ export function computeActiveReadingSeconds(
     idleCapMs = IDLE_READING_CAP_MS,
 ): number {
     if (!sliceStartMs || nowMs <= sliceStartMs) return 0;
-    const effectiveEnd = Math.min(nowMs, Math.max(sliceStartMs, lastActivityMs) + idleCapMs);
+    const activityAnchor = lastActivityMs || sliceStartMs;
+    const effectiveEnd = Math.min(nowMs, activityAnchor + idleCapMs);
     if (effectiveEnd <= sliceStartMs) return 0;
     return Math.floor((effectiveEnd - sliceStartMs) / 1000);
 }
 
 export function markReadingActivity(nowMs = Date.now()): void {
-    trackerLastActivityMs = nowMs;
-    if (!trackerSliceStartMs && readerStore.getState().activeBookId) {
+    const prevAnchor = trackerLastActivityMs || trackerSliceStartMs;
+    if (trackerSliceStartMs && prevAnchor && nowMs > prevAnchor + IDLE_READING_CAP_MS) {
+        // Resuming after an idle period: start a fresh active slice so the idle gap is never counted
+        trackerSliceStartMs = nowMs;
+    } else if (!trackerSliceStartMs && readerStore.getState().activeBookId) {
         trackerSliceStartMs = nowMs;
     }
+    trackerLastActivityMs = nowMs;
 }
 
 export async function flushReadingSession(nowMs = Date.now(), minSeconds = 5): Promise<void> {
     const bookId = readerStore.getState().activeBookId;
     if (!bookId || !trackerSliceStartMs) return;
 
-    const durationSec = computeActiveReadingSeconds(
-        trackerSliceStartMs,
-        trackerLastActivityMs || trackerSliceStartMs,
-        nowMs,
-    );
-    trackerSliceStartMs = nowMs;
-    trackerLastActivityMs = nowMs;
+    const activityAnchor = trackerLastActivityMs || trackerSliceStartMs;
+    const idleDeadline = activityAnchor + IDLE_READING_CAP_MS;
+    const isIdleExpired = nowMs >= idleDeadline;
+    const durationSec = computeActiveReadingSeconds(trackerSliceStartMs, activityAnchor, nowMs);
 
-    if (durationSec < minSeconds) return;
+    if (durationSec < minSeconds) {
+        if (isIdleExpired) {
+            trackerSliceStartMs = 0;
+        }
+        return;
+    }
+
+    const endedAt = Math.min(nowMs, idleDeadline);
+    trackerSliceStartMs = isIdleExpired ? 0 : nowMs;
     const { deviceId } = await ensureIdentity();
-    const endedAt = nowMs;
     const startedAt = Math.max(0, endedAt - durationSec * 1000);
     const session: ReadingSessionRecord = {
         id: `rs_${endedAt}_${Math.random().toString(36).slice(2, 8)}`,
@@ -270,13 +281,13 @@ export async function refreshReaderAnnotationsAndPrefs(): Promise<void> {
         listAllAnnotations(),
     ]);
     const activeBookId = readerStore.getState().activeBookId;
-    readerStore.setState({
-        preferences,
+    readerStore.setState(prev => ({
+        preferences: pendingPrefsToPersist ? prev.preferences : preferences,
         allAnnotations,
         activeBookAnnotations: activeBookId
             ? allAnnotations.filter(a => a.bookId === activeBookId)
             : [],
-    });
+    }));
 }
 
 export function findFirstReadableChapterIndex(payload: BookPayload): number {
@@ -337,13 +348,14 @@ export function buildInitialLocatorForPayload(payload: BookPayload): ReadingLoca
     };
 }
 
-export async function openBookInReader(bookId: BookId): Promise<void> {
+export async function openBookInReader(bookId: BookId): Promise<boolean> {
     const prevId = readerStore.getState().activeBookId;
     if (prevId && prevId !== bookId) {
         await flushPendingProgress();
         await flushReadingSession(Date.now(), 1);
     }
 
+    ++searchNonce;
     const unified = computeUnifiedBooks(libraryStore.getState()).find(b => b.id === bookId) ?? null;
     readerStore.setState({
         activeBookId: bookId,
@@ -356,6 +368,7 @@ export async function openBookInReader(bookId: BookId): Promise<void> {
         locationHistory: [],
         remoteProgressOffer: null,
         pdfOutline: [],
+        pdfNumPages: 0,
         pdfPageTexts: [],
         activeDrawerTab: null,
         typographyOpen: false,
@@ -397,7 +410,7 @@ export async function openBookInReader(bookId: BookId): Promise<void> {
             savedLoc && !savedAtBlankOrigin ? savedLoc : computedInitial;
 
         // Guard against user closing/switching while awaiting download
-        if (readerStore.getState().activeBookId !== bookId) return;
+        if (readerStore.getState().activeBookId !== bookId) return false;
 
         // Promote unread -> reading and update in-memory shelf order synchronously (0ms),
         // then persist to IndexedDB in the background without blocking reader render!
@@ -435,14 +448,16 @@ export async function openBookInReader(bookId: BookId): Promise<void> {
         });
 
         startTracker();
+        return true;
     } catch (err) {
-        if (readerStore.getState().activeBookId !== bookId) return;
+        if (readerStore.getState().activeBookId !== bookId) return false;
         const message = err instanceof Error ? err.message : 'Failed to open book';
         readerStore.setState({
             loadingBook: false,
             loadError: message,
         });
         pushToast(message, 'error');
+        return false;
     }
 }
 
@@ -451,6 +466,11 @@ export async function closeReader(): Promise<void> {
     await flushPendingProgress();
     await flushReadingSession(Date.now(), 1);
     stopTracker();
+    ++searchNonce;
+    if (searchWorker) {
+        searchWorker.terminate();
+        searchWorker = null;
+    }
     indexedWorkerSignature = '';
     readerStore.setState({
         activeBookId: null,
@@ -464,6 +484,7 @@ export async function closeReader(): Promise<void> {
         remoteProgressOffer: null,
         activeBookAnnotations: [],
         pdfOutline: [],
+        pdfNumPages: 0,
         pdfPageTexts: [],
         activeDrawerTab: null,
         typographyOpen: false,
@@ -480,7 +501,7 @@ export function navigateReaderTo(
     options: { recordHistory?: boolean; immediate?: boolean } = {},
 ): void {
     const state = readerStore.getState();
-    if (!state.activeBookId) return;
+    if (!state.activeBookId || !state.payload || state.loadError) return;
 
     let nextHistory = state.locationHistory;
     if (options.recordHistory !== false && state.currentLocator) {
@@ -764,21 +785,40 @@ export async function importCustomFontFile(file: File): Promise<ImportedFont> {
     if (file.size > 20 * 1024 * 1024) {
         throw new Error('Font file must be under 20 MiB');
     }
+    const extMatch = file.name.match(/\.(ttf|otf|woff2?|ttc)$/i);
+    const ext = extMatch?.[1]?.toLowerCase() ?? '';
+    const canonicalMime =
+        ext === 'ttf'
+            ? 'font/ttf'
+            : ext === 'otf'
+              ? 'font/otf'
+              : ext === 'woff'
+                ? 'font/woff'
+                : ext === 'woff2'
+                  ? 'font/woff2'
+                  : ext === 'ttc'
+                    ? 'font/sfnt'
+                    : file.type || 'font/woff2';
     const cleanName =
         file.name
             .replace(/\.(ttf|otf|woff2?|ttc)$/i, '')
-            .replace(/['"\\;{}<>]/g, '')
+            .replace(/[^a-zA-Z0-9\u00A0-\uFFFF _.-]/g, '')
             .trim() || 'Custom Font';
-    const dataUrl = await new Promise<string>((resolve, reject) => {
+    const rawDataUrl = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => resolve(String(reader.result));
         reader.onerror = () => reject(new Error('Failed to read font file'));
         reader.readAsDataURL(file);
     });
+    const base64Idx = rawDataUrl.indexOf(';base64,');
+    const dataUrl =
+        base64Idx >= 0
+            ? `data:${canonicalMime}${rawDataUrl.slice(base64Idx)}`
+            : rawDataUrl;
     const font: ImportedFont = {
         id: `font_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         name: cleanName,
-        mime: file.type || 'font/woff2',
+        mime: canonicalMime,
         dataUrl,
     };
     const nextList = [...readerStore.getState().importedFonts.filter(f => f.name !== cleanName), font];
@@ -822,8 +862,16 @@ export function setPdfOutline(toc: TocItem[]): void {
     readerStore.setState({ pdfOutline: toc });
 }
 
+export function setPdfNumPages(numPages: number): void {
+    readerStore.setState({ pdfNumPages: Math.max(0, numPages) });
+}
+
 export function setPdfPageTexts(texts: string[]): void {
     readerStore.setState({ pdfPageTexts: texts });
+    const state = readerStore.getState();
+    if (state.activeDrawerTab === 'search' && state.searchQuery.trim()) {
+        void runReaderSearch(state.searchQuery);
+    }
 }
 
 export async function runReaderSearch(query: string): Promise<SearchHit[]> {
@@ -890,6 +938,9 @@ export async function runReaderSearch(query: string): Promise<SearchHit[]> {
             const onErr = () => {
                 searchWorker?.removeEventListener('message', onMsg);
                 searchWorker?.removeEventListener('error', onErr);
+                searchWorker?.terminate();
+                searchWorker = null;
+                indexedWorkerSignature = '';
                 const fallbackChapters =
                     chapters ?? buildSearchableChapters(state.payload!, state.pdfPageTexts);
                 resolve(searchBookChapters(fallbackChapters, query));
@@ -903,7 +954,7 @@ export async function runReaderSearch(query: string): Promise<SearchHit[]> {
         hits = searchBookChapters(chapters, query);
     }
 
-    if (nonce === searchNonce) {
+    if (nonce === searchNonce && readerStore.getState().activeBookId === bookKey) {
         readerStore.setState({ searchHits: hits, isSearching: false });
     }
     return hits;

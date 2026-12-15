@@ -103,10 +103,16 @@ function buildIframeThemeCss(
     const fontWeight = preferences.fontWeight ?? 400;
     const fontScaleX = preferences.fontScaleX ?? 1;
 
-    const rootScrollRule = isPaginated
+    const htmlScrollRule = isPaginated
         ? 'height: 100%; width: 100%; overflow: hidden;'
         : isVerticalRtl
           ? 'height: 100vh; width: 100%; overflow-x: auto; overflow-y: hidden;'
+          : 'min-height: 100%;';
+
+    const bodyScrollRule = isPaginated
+        ? 'height: 100%; width: 100%; overflow: hidden;'
+        : isVerticalRtl
+          ? 'height: 100%; width: max-content; min-width: 100%; overflow: visible;'
           : 'min-height: 100%;';
 
     const stageRule = isPaginated
@@ -159,7 +165,12 @@ html, body {
   overflow-anchor: none;
   writing-mode: ${isVerticalRtl ? 'vertical-rl' : 'horizontal-tb'};
   ${isVerticalRtl ? 'text-orientation: mixed;' : ''}
-  ${rootScrollRule}
+}
+html {
+  ${htmlScrollRule}
+}
+body {
+  ${bodyScrollRule}
 }
 .or-v-tcy {
   -webkit-text-combine: horizontal;
@@ -202,7 +213,7 @@ html, body {
   text-align: start;
   text-wrap: pretty;
   -webkit-touch-callout: none;
-  ${!isVerticalRtl && Math.abs(fontScaleX - 1) > 0.005 ? `transform: scaleX(${fontScaleX}); transform-origin: top center;` : ''}
+  ${!isPaginated && !isVerticalRtl && Math.abs(fontScaleX - 1) > 0.005 ? `transform: scaleX(${fontScaleX}); transform-origin: top center;` : ''}
   ${
       isPaginated
           ? isVerticalRtl
@@ -411,7 +422,7 @@ export const EpubRenderer = forwardRef<
     const dragOverlayRef = useRef<HTMLDivElement | null>(null);
     const dragDimRef = useRef<HTMLDivElement | null>(null);
     const dragFoldRef = useRef<HTMLDivElement | null>(null);
-    const lastNavNonce = useRef<number>(-1);
+    const lastNavNonce = useRef<number>(navigationCommand?.nonce ?? -1);
     const localSeekNonceRef = useRef<number>(1000);
     const lastAppliedSeekKeyRef = useRef<string>('');
     const programmaticSeekUntilRef = useRef<number>(0);
@@ -543,10 +554,12 @@ export const EpubRenderer = forwardRef<
 
     const expectedAssetKey = `${bookId}:${useInfiniteStream ? `inf:${streamSeed.anchor}:${streamSeed.nonce}` : `ch:${safeIndex}`}`;
 
-    // Preserve exact reading position whenever switching scroll <-> paginated <-> infinite <-> vertical-rl
-    const prevModeSigRef = useRef(`${isPaginated}:${useInfiniteStream}:${isVerticalRtl}`);
+    // Preserve exact reading position whenever switching scroll <-> paginated <-> infinite <-> vertical-rl <-> script
+    const prevModeSigRef = useRef(
+        `${isPaginated}:${useInfiniteStream}:${isVerticalRtl}:${textScript}:${scriptRevision}`,
+    );
     useLayoutEffect(() => {
-        const nextSig = `${isPaginated}:${useInfiniteStream}:${isVerticalRtl}`;
+        const nextSig = `${isPaginated}:${useInfiniteStream}:${isVerticalRtl}:${textScript}:${scriptRevision}`;
         if (prevModeSigRef.current === nextSig) return;
         prevModeSigRef.current = nextSig;
 
@@ -570,7 +583,7 @@ export const EpubRenderer = forwardRef<
             blockOffsetRatio: anchor.blockOffsetRatio,
             fraction: anchor.chapterFraction,
         });
-    }, [isPaginated, useInfiniteStream, isVerticalRtl, chapters.length]);
+    }, [isPaginated, useInfiniteStream, isVerticalRtl, textScript, scriptRevision, chapters.length]);
 
     // Revoke dynamically created infinite-scroll blob URLs whenever srcDoc reloads or unmounts
     useEffect(() => {
@@ -774,9 +787,12 @@ ${cssChunks.join('\n')}
                 colsEl.style.columnGap = '';
                 colsEl.style.columnFill = '';
                 colsEl.style.padding = '';
+                colsEl.style.transition = '';
                 colsEl.style.transform = '';
                 return;
             }
+
+            colsEl.style.transition = '';
 
             const effectiveTarget =
                 target?.preserveLiveAnchor || target === undefined
@@ -1032,13 +1048,38 @@ ${cssChunks.join('\n')}
                 setTurnPulse({ dir: delta, id: Date.now() + Math.random() });
             }
 
+            const snapCurrentPageBack = () => {
+                const colsEl = doc?.getElementById('or-epub-columns');
+                const stageEl = doc?.getElementById('or-epub-stage');
+                if (!colsEl) return;
+                colsEl.style.transition = '';
+                if (isVerticalRtl) {
+                    const stops = verticalStopsRef.current;
+                    const activeStop =
+                        stops[Math.min(Math.max(0, pageRef.current), stops.length - 1)];
+                    const start = activeStop ? activeStop.start : pageRef.current * strideRef.current;
+                    colsEl.style.transform = `translate3d(${start}px, 0, 0)`;
+                    if (stageEl && iframe) {
+                        const clipLeft = activeStop
+                            ? Math.max(0, iframe.clientWidth - activeStop.width)
+                            : 0;
+                        stageEl.style.clipPath = clipLeft > 0 ? `inset(0 0 0 ${clipLeft}px)` : '';
+                    }
+                } else {
+                    colsEl.style.transform = `translate3d(-${pageRef.current * strideRef.current}px, 0, 0)`;
+                    if (stageEl) stageEl.style.clipPath = '';
+                }
+            };
+
             const targetPage = pageRef.current + delta;
             if (targetPage < 0) {
                 if (safeIndex > 0) goToChapter(safeIndex - 1, 0.99);
+                else snapCurrentPageBack();
                 return;
             }
             if (targetPage >= totalPagesRef.current) {
                 if (safeIndex < chapters.length - 1) goToChapter(safeIndex + 1, 0);
+                else snapCurrentPageBack();
                 return;
             }
 
@@ -1153,10 +1194,11 @@ ${cssChunks.join('\n')}
 
         const seekKey = `${iframeReadyNonce}:${seekState.nonce}:${seekState.targetChapter ?? 0}:${isPaginated}:${useInfiniteStream}:${isVerticalRtl}`;
         if (lastAppliedSeekKeyRef.current === seekKey) return;
-        lastAppliedSeekKeyRef.current = seekKey;
         programmaticSeekUntilRef.current = Date.now() + 300;
 
         const raf = requestAnimationFrame(() => {
+            if (iframeRef.current?.contentDocument !== doc) return;
+            lastAppliedSeekKeyRef.current = seekKey;
             if (isPaginated) {
                 measureAndApplyPagination({
                     blockIndex: seekState.blockIndex,
@@ -1179,7 +1221,13 @@ ${cssChunks.join('\n')}
                 seekState.fraction !== undefined && seekState.fraction > 0 ? seekState.fraction : 0;
 
             if (seekState.anchor) {
-                const target = doc.getElementById(seekState.anchor);
+                const escapedAnchor =
+                    typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+                        ? CSS.escape(seekState.anchor)
+                        : seekState.anchor.replace(/["\\]/g, '\\$&');
+                const target =
+                    bodyEl.querySelector<HTMLElement>(`[id="${escapedAnchor}"]`) ??
+                    doc.getElementById(seekState.anchor);
                 if (target) {
                     scrollWindowToBlock(win, doc, target, isVerticalRtl, 0);
                     latestCallbacksRef.current.onPageMetricsChange?.({
@@ -1492,6 +1540,7 @@ ${cssChunks.join('\n')}
         }
 
         const emitSelection = () => {
+            if (iframeRef.current?.contentDocument !== doc) return;
             const sel = win.getSelection();
             if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
             const articles = Array.from(doc.querySelectorAll<HTMLElement>('[data-epub-chapter]'));
@@ -1521,12 +1570,16 @@ ${cssChunks.join('\n')}
         };
 
         let selTimer: ReturnType<typeof setTimeout> | null = null;
+        let touchEndSelTimer: ReturnType<typeof setTimeout> | null = null;
         doc.addEventListener('selectionchange', () => {
             if (selTimer) clearTimeout(selTimer);
             selTimer = setTimeout(emitSelection, 95);
         });
         doc.addEventListener('mouseup', emitSelection);
-        doc.addEventListener('touchend', () => setTimeout(emitSelection, 50));
+        doc.addEventListener('touchend', () => {
+            if (touchEndSelTimer) clearTimeout(touchEndSelTimer);
+            touchEndSelTimer = setTimeout(emitSelection, 50);
+        });
 
         // Wheel: RTL remap + non-infinite scroll boundary chapter transitions
         let wheelOverscrollDir: -1 | 1 | 0 = 0;
@@ -1646,6 +1699,11 @@ ${cssChunks.join('\n')}
             samples: Array<{ x: number; t: number }>;
         } | null = null;
         let lpTimer: ReturnType<typeof setTimeout> | null = null;
+        win.addEventListener('pagehide', () => {
+            if (selTimer) clearTimeout(selTimer);
+            if (touchEndSelTimer) clearTimeout(touchEndSelTimer);
+            if (lpTimer) clearTimeout(lpTimer);
+        });
 
         const getCurrentPageBase = () => {
             if (isVerticalRtlRef.current) {
@@ -1661,13 +1719,7 @@ ${cssChunks.join('\n')}
             const colsEl = doc.getElementById('or-epub-columns');
             const stageEl = doc.getElementById('or-epub-stage');
             if (!colsEl || !isPaginatedRef.current) return;
-            const anim = pageAnimationRef.current;
-            colsEl.style.transition =
-                anim === 'none'
-                    ? 'none'
-                    : anim === 'simulation'
-                      ? 'transform 300ms cubic-bezier(0.22, 1, 0.36, 1)'
-                      : 'transform 260ms cubic-bezier(0.22, 1, 0.36, 1)';
+            colsEl.style.transition = '';
             colsEl.style.transform = `translate3d(${getCurrentPageBase()}px, 0, 0)`;
             if (stageEl && isVerticalRtlRef.current) {
                 const stops = verticalStopsRef.current;
@@ -1703,6 +1755,7 @@ ${cssChunks.join('\n')}
             const artEl = blockEl?.closest<HTMLElement>('[data-epub-chapter]');
             if (blockEl && artEl && (blockEl.textContent ?? '').trim()) {
                 lpTimer = setTimeout(() => {
+                    if (iframeRef.current?.contentDocument !== doc) return;
                     const sel = win.getSelection();
                     if (sel && !sel.isCollapsed) return;
                     const chIdx = Number(artEl.getAttribute('data-epub-chapter') ?? safeIndexRef.current);
@@ -1812,13 +1865,7 @@ ${cssChunks.join('\n')}
                 });
                 const colsEl = doc.getElementById('or-epub-columns');
                 if (colsEl) {
-                    const anim = pageAnimationRef.current;
-                    colsEl.style.transition =
-                        anim === 'none'
-                            ? 'none'
-                            : anim === 'simulation'
-                              ? 'transform 300ms cubic-bezier(0.22, 1, 0.36, 1)'
-                              : 'transform 260ms cubic-bezier(0.22, 1, 0.36, 1)';
+                    colsEl.style.transition = '';
                 }
                 if (swipe === 'next') {
                     lastSwipeAtRef.current = Date.now();

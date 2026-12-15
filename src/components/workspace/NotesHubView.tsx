@@ -11,7 +11,9 @@ import {
     removeAnnotationEntry,
     updateAnnotationEntry,
 } from '../../stores/readerStore.ts';
+import { pushToast } from '../../stores/toastStore.ts';
 import type { AnnotationRecord, HighlightColor } from '../../types/index.ts';
+import { exportTextFile } from '../../utils/fileExport.ts';
 import { Badge } from '../ui/Badge.tsx';
 import { Button } from '../ui/Button.tsx';
 import { ConfirmDialog } from '../ui/ConfirmDialog.tsx';
@@ -25,18 +27,6 @@ const COLORS: Array<{ key: HighlightColor; css: string }> = [
     { key: 'rose', css: 'var(--hl-rose-solid)' },
     { key: 'sky', css: 'var(--hl-sky-solid)' },
 ];
-
-function triggerDownload(filename: string, content: string, mime: string) {
-    const blob = new Blob([content], { type: mime });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
 
 export function NotesHubView() {
     const { t } = useI18n();
@@ -103,8 +93,21 @@ export function NotesHubView() {
     };
 
     const handleJump = async (ann: AnnotationRecord) => {
-        await openBookInReader(ann.bookId);
-        navigateReaderTo(ann.locator, { recordHistory: false, immediate: true });
+        const opened = await openBookInReader(ann.bookId);
+        if (opened) {
+            navigateReaderTo(ann.locator, { recordHistory: false, immediate: true });
+        }
+    };
+
+    const handleExportNotes = async (filename: string, content: string, mime: string) => {
+        try {
+            const outcome = await exportTextFile(filename, content, mime);
+            if (outcome === 'copied') {
+                pushToast(t('common.copied'), 'success');
+            }
+        } catch (err) {
+            pushToast(err instanceof Error ? err.message : 'Export failed', 'error');
+        }
     };
 
     return (
@@ -123,7 +126,7 @@ export function NotesHubView() {
                         size="sm"
                         disabled={filtered.length === 0}
                         onClick={() =>
-                            triggerDownload(
+                            void handleExportNotes(
                                 'omnireader-notes.md',
                                 formatNotesAsMarkdown(filtered, booksById),
                                 'text/markdown;charset=utf-8',
@@ -139,7 +142,7 @@ export function NotesHubView() {
                         size="sm"
                         disabled={filtered.length === 0}
                         onClick={() =>
-                            triggerDownload(
+                            void handleExportNotes(
                                 'omnireader-notes.json',
                                 formatNotesAsJson(filtered, booksById),
                                 'application/json;charset=utf-8',

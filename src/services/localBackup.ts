@@ -386,12 +386,22 @@ export async function importLocalBackupSnapshot(raw: unknown): Promise<LocalBack
                     typeof incomingPrefs.updatedAt === 'number'
                         ? incomingPrefs.updatedAt
                         : Date.now();
-                if (incomingUpdatedAt >= localUpdatedAt) {
+                if (incomingUpdatedAt > localUpdatedAt) {
+                    const localBg = prefRow?.value?.backgroundImage;
+                    const incomingBg = incomingPrefs.backgroundImage;
+                    const preservedBg =
+                        incomingBg &&
+                        !incomingBg.dataUrl &&
+                        incomingBg.enabled !== false &&
+                        localBg?.dataUrl
+                            ? { ...incomingBg, dataUrl: localBg.dataUrl }
+                            : incomingBg;
                     await reqToPromise(
                         s[STORES.KV_SETTINGS].put({
                             key: 'reader_preferences',
                             value: mergeReaderPreferences({
                                 ...incomingPrefs,
+                                ...(preservedBg ? { backgroundImage: preservedBg } : {}),
                                 updatedAt: incomingUpdatedAt,
                             }),
                         }),

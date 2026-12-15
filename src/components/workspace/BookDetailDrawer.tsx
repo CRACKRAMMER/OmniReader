@@ -87,9 +87,14 @@ const ALLOWED_COVER_MIMES = new Set([
     'image/avif',
 ]);
 
+const ALLOWED_COVER_EXT_RE = /\.(png|jpe?g|gif|webp|avif)$/i;
+
 async function compressCoverImage(file: File): Promise<Blob> {
     const mime = file.type.split(';')[0].trim().toLowerCase();
-    if (!ALLOWED_COVER_MIMES.has(mime)) {
+    const validByMime = ALLOWED_COVER_MIMES.has(mime);
+    const validByExt =
+        (!mime || mime === 'application/octet-stream') && ALLOWED_COVER_EXT_RE.test(file.name);
+    if (!validByMime && !validByExt) {
         throw new Error('Please choose a valid raster image file (PNG, JPEG, WebP, GIF, or AVIF)');
     }
     if (file.size > 12 * 1024 * 1024) {
@@ -709,7 +714,7 @@ function BookDetailInner({
                         </Button>
                     ) : null}
 
-                    {canDeleteRemote || book.hasLocalPayload ? (
+                    {canDeleteRemote || book.hasLocalPayload || !book.hasRemoteCopy ? (
                         <Button
                             variant="danger"
                             onClick={() =>

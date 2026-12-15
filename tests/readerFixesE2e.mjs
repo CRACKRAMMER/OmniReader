@@ -586,9 +586,116 @@ async function run() {
         assert.ok(mdVertNums.uprightCount > 0, 'Markdown vertical-rl must wrap 1/3+ digit numbers in .or-v-upright');
         assert.equal(mdVertNums.codeWrapped, 0, 'Markdown vertical-rl must skip <code> blocks');
 
+        // ============================================================
+        // 4. Full Review Regressions: EPUB Vertical-RL Scroll + Initial Scroll Restore + Update Checker UI
+        // ============================================================
+        // Reset direction back to horizontal & scroll mode, exit to shelf
+        sheet = await openLayoutSettings(page);
+        await sheet.getByRole('radio', { name: /横排|Horizontal/ }).click();
+        await sheet.getByRole('radio', { name: /滚动|Scroll/ }).click();
+        await closeSettings(page);
+        await page.getByTestId('reader-exit-btn').click();
+
+        // 4a. TXT Initial Scroll Restore on Reopen (Bug #1 from full code review)
+        await page.getByTestId('nav-tab-shelf').click();
+        await page.getByTestId('shelf-view').getByText('seven-chapter-scroll').first().click();
+        await page.getByTestId('txt-scroll-container').waitFor();
+        await page.waitForTimeout(350);
+
+        const savedTxtScrollTop = await page.evaluate(() => {
+            const sc = document.querySelector('[data-testid="txt-scroll-container"]');
+            sc.scrollTop = Math.round((sc.scrollHeight - sc.clientHeight) * 0.45);
+            return sc.scrollTop;
+        });
+        assert.ok(savedTxtScrollTop > 200, `Expected TXT scrollTop > 200, got ${savedTxtScrollTop}`);
+        await page.waitForTimeout(450);
+
+        // Exit & reopen same TXT book -> MUST restore near savedTxtScrollTop (NOT jump back to 0!)
+        await page.getByTestId('reader-exit-btn').click();
+        await page.getByTestId('nav-tab-shelf').click();
+        await page.getByTestId('shelf-view').getByText('seven-chapter-scroll').first().click();
+        await page.getByTestId('txt-scroll-container').waitFor();
+        await page.waitForTimeout(450);
+
+        const restoredTxtScrollTop = await page.evaluate(
+            () => document.querySelector('[data-testid="txt-scroll-container"]')?.scrollTop ?? 0,
+        );
+        assert.ok(
+            restoredTxtScrollTop > 120,
+            `TXT initial scroll restore dropped back to top! saved=${savedTxtScrollTop}, restored=${restoredTxtScrollTop}`,
+        );
+        await page.getByTestId('reader-exit-btn').click();
+
+        // 4b. EPUB Vertical-RL Scroll Mode (Bug #2 from full code review: html vs body dual scroll container)
+        await page.getByTestId('nav-tab-shelf').click();
+        await page.getByTestId('shelf-view').getByText('七章带图EPUB测试').first().click();
+        await page.getByTestId('epub-reader-iframe').waitFor();
+        await page.waitForTimeout(350);
+
+        sheet = await openLayoutSettings(page);
+        await sheet.getByRole('radio', { name: /滚动|Scroll/ }).click();
+        await sheet.getByRole('radio', { name: /竖排|Vertical/ }).click();
+        await closeSettings(page);
+        await page.waitForTimeout(450);
+
+        const epubVertScrollFrame = await (
+            await page.getByTestId('epub-reader-iframe').elementHandle()
+        ).contentFrame();
+        const epubVertMetrics = await epubVertScrollFrame.evaluate(() => {
+            const maxScroll = document.documentElement.scrollWidth - window.innerWidth;
+            window.scrollTo(-Math.min(400, Math.max(0, maxScroll)), 0);
+            return {
+                scrollWidth: document.documentElement.scrollWidth,
+                innerWidth: window.innerWidth,
+                maxScroll,
+                scrollXAfter: window.scrollX,
+            };
+        });
+        assert.ok(
+            epubVertMetrics.maxScroll > 100,
+            `EPUB vertical-rl scroll must overflow documentElement (maxScroll=${epubVertMetrics.maxScroll})`,
+        );
+        assert.ok(
+            Math.abs(epubVertMetrics.scrollXAfter) > 50,
+            `EPUB vertical-rl window.scrollTo failed (scrollX=${epubVertMetrics.scrollXAfter})`,
+        );
+
+        // Restore horizontal mode before exiting
+        sheet = await openLayoutSettings(page);
+        await sheet.getByRole('radio', { name: /横排|Horizontal/ }).click();
+        await closeSettings(page);
+        await page.getByTestId('reader-exit-btn').click();
+
+        // 4c. Check for Updates & View Releases UI
+        await page.route('https://api.github.com/repos/CRACKRAMMER/OmniReader/releases/latest', route =>
+            route.fulfill({
+                status: 200,
+                contentType: 'application/json',
+                body: JSON.stringify({
+                    tag_name: 'v9.9.9',
+                    name: 'OmniReader v9.9.9',
+                    html_url: 'https://github.com/CRACKRAMMER/OmniReader/releases/tag/v9.9.9',
+                    published_at: '2026-12-20T00:00:00Z',
+                    body: '## What is New\n- Amazing new feature',
+                }),
+            }),
+        );
+        await page.getByTestId('open-settings-btn').click();
+        await page.getByTestId('settings-modal').waitFor();
+        await page.getByTestId('settings-tab-data').click();
+        await page.getByTestId('check-updates-btn').waitFor();
+        await page.getByTestId('open-releases-btn').waitFor();
+        await page.getByTestId('check-updates-btn').click();
+        await page.getByTestId('update-check-result').waitFor();
+        const updateStatus = await page
+            .getByTestId('update-check-result')
+            .getAttribute('data-update-status');
+        assert.equal(updateStatus, 'update-available', 'Expected update-available banner for v9.9.9');
+        await page.getByTestId('download-update-btn').waitFor();
+
         assert.deepEqual(errors, [], `Unexpected browser errors: ${errors.join('; ')}`);
         console.log(
-            'PASS: v2.1.1 Reader Stability E2E (EPUB/TXT Infinite Scroll + Mode/Reflow Anchoring + Markdown Highlight Stability + Vertical-RL Numbers)',
+            'PASS: Reader Stability + Full Review Regression + Update Checker E2E',
         );
     } finally {
         await browser.close();

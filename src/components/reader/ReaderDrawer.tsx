@@ -20,6 +20,7 @@ import type {
     TocItem,
     TocMetaDisplayMode,
 } from '../../types/index.ts';
+import { exportTextFile } from '../../utils/fileExport.ts';
 import {
     computeTocChapterMetrics,
     formatTocMetaLabel,
@@ -34,18 +35,6 @@ import {
     IconSearch,
     IconTrash,
 } from '../ui/Icons.tsx';
-
-function triggerDownload(filename: string, content: string, mime: string): void {
-    const blob = new Blob([content], { type: mime });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
 
 function filterTocTree(
     items: TocItem[],
@@ -132,7 +121,8 @@ function findActiveTocItemId(
         return best.id;
     }
 
-    // 3. Multi-chapter TOC (TXT / EPUB / PDF): match deepest child or chapterIndex
+    // 3. Multi-chapter TOC (TXT / EPUB / PDF): match deepest child or exact chapterIndex,
+    // falling back to the last entry at or before locator.chapterIndex (e.g. sliced TXT chapters or PDF pages between outline headings).
     const matchByChapter = (list: TocItem[]): string | null => {
         for (const item of list) {
             if (item.children?.length) {
@@ -145,7 +135,18 @@ function findActiveTocItemId(
         }
         return null;
     };
-    return matchByChapter(items);
+    const exactMatch = matchByChapter(items);
+    if (exactMatch) return exactMatch;
+
+    let floorMatch: TocItem | null = null;
+    for (const it of flat) {
+        if (it.locator.chapterIndex <= locator.chapterIndex) {
+            floorMatch = it;
+        } else {
+            break;
+        }
+    }
+    return floorMatch?.id ?? null;
 }
 
 function TocTreeList({
@@ -238,6 +239,7 @@ export function ReaderDrawer({
         currentLocator,
         activeBookAnnotations,
         pdfOutline,
+        pdfNumPages,
         pdfPageTexts,
         preferences,
         activeDrawerTab,
@@ -256,6 +258,8 @@ export function ReaderDrawer({
     const [clickedTocState, setClickedTocState] = useState<{
         bookId: string;
         tocId: string;
+        chapterIndex: number;
+        anchor?: string;
     } | null>(null);
     const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const prevTabRef = useRef<ReaderDrawerTab>(null);
@@ -263,6 +267,25 @@ export function ReaderDrawer({
     useEffect(() => {
         setLocalQuery(searchQuery);
     }, [searchQuery]);
+
+    // Reset clicked TOC highlight when drawer leaves TOC tab (e.g. Android Back button)
+    // or when reading progresses away from the clicked chapter/anchor.
+    useEffect(() => {
+        if (!clickedTocState) return;
+        if (activeDrawerTab !== 'toc') {
+            setClickedTocState(null);
+            return;
+        }
+        if (
+            currentLocator &&
+            (currentLocator.chapterIndex !== clickedTocState.chapterIndex ||
+                (clickedTocState.anchor &&
+                    currentLocator.snippet?.startsWith('#') &&
+                    currentLocator.snippet.slice(1) !== clickedTocState.anchor))
+        ) {
+            setClickedTocState(null);
+        }
+    }, [activeDrawerTab, currentLocator, clickedTocState]);
 
     useEffect(() => {
         return () => {
@@ -274,7 +297,7 @@ export function ReaderDrawer({
         if (!payload) return [];
         if (payload.format === 'pdf') {
             if (pdfOutline.length > 0) return pdfOutline;
-            const total = Math.max(1, pdfPageTexts.length);
+            const total = Math.max(1, pdfNumPages || activeBook?.pageCount || pdfPageTexts.length);
             return Array.from({ length: total }, (_, idx) => ({
                 id: `pdf-page-${idx}`,
                 title: `Page ${idx + 1}`,
@@ -290,7 +313,7 @@ export function ReaderDrawer({
             }));
         }
         return payload.toc;
-    }, [payload, pdfOutline, pdfPageTexts.length]);
+    }, [payload, pdfOutline, pdfNumPages, activeBook?.pageCount, pdfPageTexts.length]);
 
     const [lastOpenTab, setLastOpenTab] = useState<Exclude<ReaderDrawerTab, null>>('toc');
     if (activeDrawerTab && activeDrawerTab !== lastOpenTab) {
@@ -364,16 +387,28 @@ export function ReaderDrawer({
         void runReaderSearch(localQuery);
     };
 
-    const handleExportBookNotes = (format: 'md' | 'json') => {
+    const handleExportBookNotes = async (format: 'md' | 'json') => {
         if (!activeBook) return;
         const map = new Map([[activeBook.id, { title: activeBook.title, author: activeBook.author }]]);
         const safeBase = activeBook.title.replace(/[^\w\u4e00-\u9fa5-]+/g, '_').slice(0, 48) || 'notes';
-        if (format === 'md') {
-            const md = formatNotesAsMarkdown(activeBookAnnotations, map);
-            triggerDownload(`${safeBase}-notes.md`, md, 'text/markdown;charset=utf-8');
-        } else {
-            const json = formatNotesAsJson(activeBookAnnotations, map);
-            triggerDownload(`${safeBase}-notes.json`, json, 'application/json;charset=utf-8');
+        try {
+            const outcome =
+                format === 'md'
+                    ? await exportTextFile(
+                          `${safeBase}-notes.md`,
+                          formatNotesAsMarkdown(activeBookAnnotations, map),
+                          'text/markdown;charset=utf-8',
+                      )
+                    : await exportTextFile(
+                          `${safeBase}-notes.json`,
+                          formatNotesAsJson(activeBookAnnotations, map),
+                          'application/json;charset=utf-8',
+                      );
+            if (outcome === 'copied') {
+                pushToast(t('common.copied'), 'success');
+            }
+        } catch (err) {
+            pushToast(err instanceof Error ? err.message : 'Export failed', 'error');
         }
     };
 
@@ -395,7 +430,12 @@ export function ReaderDrawer({
                 ? { ...annOrTocLocator, snippet: `#${effectiveAnchor}` }
                 : annOrTocLocator;
         if (selectedTocId && activeBook?.id) {
-            setClickedTocState({ bookId: activeBook.id, tocId: selectedTocId });
+            setClickedTocState({
+                bookId: activeBook.id,
+                tocId: selectedTocId,
+                chapterIndex: annOrTocLocator.chapterIndex,
+                anchor: effectiveAnchor,
+            });
         }
         navigateReaderTo(nextLocator, { recordHistory: false, immediate: true });
     };

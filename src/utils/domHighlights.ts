@@ -9,8 +9,8 @@ export interface SelectionResolution {
 function getBlockElement(node: Node | null, root: HTMLElement): HTMLElement | null {
     let cur: Node | null = node;
     while (cur && cur !== root) {
-        if (cur instanceof root.ownerDocument.defaultView!.HTMLElement && cur.hasAttribute('data-block-index')) {
-            return cur;
+        if (cur.nodeType === 1 && (cur as HTMLElement).hasAttribute('data-block-index')) {
+            return cur as HTMLElement;
         }
         cur = cur.parentNode;
     }
@@ -19,16 +19,43 @@ function getBlockElement(node: Node | null, root: HTMLElement): HTMLElement | nu
 
 /** Compute UTF-16 character offset within a block element's text content up to `(targetNode, targetOffset)`. */
 function utf16OffsetWithinBlock(block: HTMLElement, targetNode: Node, targetOffset: number): number {
-    const doc = block.ownerDocument;
-    const walker = doc.createTreeWalker(block, 4 /* NodeFilter.SHOW_TEXT */);
-    let offset = 0;
-    let node: Node | null;
-    while ((node = walker.nextNode())) {
-        if (node === targetNode) {
-            return offset + Math.min(targetOffset, (node.textContent ?? '').length);
+    if (targetNode.nodeType === 3) {
+        const doc = block.ownerDocument;
+        const walker = doc.createTreeWalker(block, 4 /* NodeFilter.SHOW_TEXT */);
+        let offset = 0;
+        let node: Node | null;
+        while ((node = walker.nextNode())) {
+            if (node === targetNode) {
+                return offset + Math.min(Math.max(0, targetOffset), (node.textContent ?? '').length);
+            }
+            offset += (node.textContent ?? '').length;
         }
-        offset += (node.textContent ?? '').length;
+        return offset;
     }
+
+    // Element boundary (e.g. Range.selectNodeContents, triple-click, or inline element boundary)
+    let offset = 0;
+    let found = false;
+    const walk = (cur: Node): void => {
+        if (found) return;
+        if (cur === targetNode) {
+            const limit = Math.min(Math.max(0, targetOffset), cur.childNodes.length);
+            for (let i = 0; i < limit; i++) {
+                offset += (cur.childNodes[i].textContent ?? '').length;
+            }
+            found = true;
+            return;
+        }
+        if (cur.nodeType === 3) {
+            offset += (cur.textContent ?? '').length;
+            return;
+        }
+        for (let i = 0; i < cur.childNodes.length; i++) {
+            walk(cur.childNodes[i]);
+            if (found) return;
+        }
+    };
+    walk(block);
     return offset;
 }
 
@@ -54,14 +81,19 @@ export function resolveDomSelection(
     if (!targetBlock) return null;
 
     const blockIndex = Number(targetBlock.getAttribute('data-block-index') ?? '0');
-    const charOffset = utf16OffsetWithinBlock(targetBlock, range.startContainer, range.startOffset);
     const blockLen = (targetBlock.textContent ?? '').length;
-
+    let charOffset: number;
     let charLength: number;
-    if (startBlock && endBlock && startBlock === endBlock) {
+    if (!startBlock && endBlock) {
+        charOffset = 0;
+        const endOffset = utf16OffsetWithinBlock(endBlock, range.endContainer, range.endOffset);
+        charLength = Math.max(1, endOffset);
+    } else if (startBlock && endBlock && startBlock === endBlock) {
+        charOffset = utf16OffsetWithinBlock(targetBlock, range.startContainer, range.startOffset);
         const endOffset = utf16OffsetWithinBlock(targetBlock, range.endContainer, range.endOffset);
         charLength = Math.max(1, endOffset - charOffset);
     } else {
+        charOffset = utf16OffsetWithinBlock(targetBlock, range.startContainer, range.startOffset);
         charLength = Math.max(1, blockLen - charOffset);
     }
 

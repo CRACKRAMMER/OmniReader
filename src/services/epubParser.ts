@@ -44,6 +44,18 @@ const parseXmlOrHtml = (text: string): Document => {
     }
 };
 
+const parseXhtmlOrHtml = (text: string): Document => {
+    try {
+        const xhtml = new DOMParser().parseFromString(text, 'application/xhtml+xml');
+        if (xhtml.getElementsByTagName('parsererror').length === 0 && xhtml.body) {
+            return xhtml;
+        }
+    } catch {
+        // Fall back to HTML5 parser below
+    }
+    return new DOMParser().parseFromString(text, 'text/html');
+};
+
 function resolvePath(href: string, base: string): { path: string; fragment: string } {
     const url = new URL(href, `https://epub.invalid/${base}`);
     if (url.origin !== 'https://epub.invalid') {
@@ -311,7 +323,7 @@ export async function parseEpub(
         if (!item) continue;
         const isLinear = (ref.getAttribute('linear') || '').toLowerCase() !== 'no';
 
-        const doc = new DOMParser().parseFromString(await readText(item.href), 'text/html');
+        const doc = parseXhtmlOrHtml(await readText(item.href));
         const chapterAssets = new Set<string>();
         const cssParts: string[] = [];
 
@@ -527,7 +539,8 @@ export async function parseEpub(
                     );
                 }
             }
-        } else {
+        }
+        if (!flatToc.length) {
             const ncx = Array.from(manifest.values()).find(
                 item => item.mime === 'application/x-dtbncx+xml',
             );
@@ -596,9 +609,25 @@ export async function parseEpub(
 
     let coverBlob: Blob | undefined;
     if (coverEntry) {
-        const resolved = await registerAsset(coverEntry.href, '');
-        if (resolved?.kind === 'asset') {
-            coverBlob = resources.get(resolved.path)?.blob;
+        const coverPath = coverEntry.href;
+        if (resources.has(coverPath)) {
+            coverBlob = resources.get(coverPath)?.blob;
+        } else if (zip.file(coverPath) && isSupportedAssetMime(coverEntry.mime)) {
+            try {
+                const uint8 = await readBytes(coverPath);
+                const copy = new Uint8Array(uint8.byteLength);
+                copy.set(uint8);
+                const blob = new Blob([copy], { type: coverEntry.mime });
+                resources.set(coverPath, { mime: coverEntry.mime, blob });
+                coverBlob = blob;
+            } catch (err) {
+                if (
+                    err instanceof Error &&
+                    (err.message.includes('size limit') || err.message.includes('entry limit'))
+                ) {
+                    throw err;
+                }
+            }
         }
     }
 

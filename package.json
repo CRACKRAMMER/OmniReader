@@ -1,7 +1,7 @@
 {
   "name": "omnireader",
   "private": true,
-  "version": "2.1.1",
+  "version": "2.1.2",
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -20,7 +20,7 @@
   },
   "dependencies": {
     "@noble/hashes": "^2.4.0",
-    "@tauri-apps/api": "^2.10.1",
+    "@tauri-apps/api": "~2.12.5",
     "@tauri-apps/plugin-dialog": "^2.6.0",
     "@tauri-apps/plugin-fs": "^2.4.5",
     "dompurify": "^3.4.14",
@@ -39,7 +39,7 @@
   "devDependencies": {
     "@eslint/js": "^9.39.1",
     "@tailwindcss/vite": "^4.2.1",
-    "@tauri-apps/cli": "^2.10.0",
+    "@tauri-apps/cli": "~2.12.6",
     "@types/node": "^24.10.1",
     "@types/react": "^19.2.7",
     "@types/react-dom": "^19.2.3",

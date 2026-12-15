@@ -170,6 +170,7 @@ export function AppShell({
         setImporting(true);
         try {
             if (useDesktopNativeDialog) {
+                let pickedPaths: string[] | null = null;
                 try {
                     const { open } = await import('@tauri-apps/plugin-dialog');
                     const picked = await open({
@@ -181,16 +182,19 @@ export function AppShell({
                             },
                         ],
                     });
-                    const paths = Array.isArray(picked) ? picked : picked ? [picked] : [];
-                    if (paths.length > 0 && paths.every(p => !p.startsWith('content://'))) {
-                        const imported = await importTauriPaths(paths, uploadOptions);
+                    pickedPaths = Array.isArray(picked) ? picked : picked ? [picked] : [];
+                } catch {
+                    // Fall back to standard web input picker when native path dialog is unsupported.
+                    pickedPaths = null;
+                }
+                if (pickedPaths !== null) {
+                    if (pickedPaths.length === 0) return;
+                    if (pickedPaths.every(p => !p.startsWith('content://'))) {
+                        const imported = await importTauriPaths(pickedPaths, uploadOptions);
                         pushToast(t('import.done', { count: imported.length }), 'success');
                         closeImport();
                         return;
                     }
-                    if (paths.length === 0) return;
-                } catch {
-                    // Fall back to standard web input picker when native path dialog is unsupported.
                 }
             }
 

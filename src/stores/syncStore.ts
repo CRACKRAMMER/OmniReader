@@ -50,6 +50,7 @@ import {
     removeRemoteCatalog,
 } from './libraryStore.ts';
 import {
+    flushPendingPreferences,
     flushPendingProgress,
     flushReadingSession,
     readerStore,
@@ -110,6 +111,7 @@ export const syncStore = createStore<SyncState>({
 
 let inFlightSync: Promise<void> | null = null;
 let rerunSyncRequested = false;
+let rerunRefreshCatalog = false;
 let scheduledSyncTimer: ReturnType<typeof setTimeout> | null = null;
 let lifecycleStarted = false;
 
@@ -140,6 +142,10 @@ function registerProviderForSource(
                           }
                         : s,
                 );
+                const updatedSource = updated.find(s => s.id === sourceId);
+                if (updatedSource) {
+                    providerRegistry.get(sourceId)?.updateConfig(updatedSource);
+                }
                 syncStore.setState({
                     sources: updated,
                     syncing: false,
@@ -172,7 +178,7 @@ export function scheduleAutoSync(): void {
     if (scheduledSyncTimer) clearTimeout(scheduledSyncTimer);
     scheduledSyncTimer = setTimeout(() => {
         scheduledSyncTimer = null;
-        void syncNow();
+        void syncNow().catch(() => {});
     }, 1500);
 }
 
@@ -213,11 +219,14 @@ export async function hydrateSyncStore(): Promise<void> {
         }
     }
 
-    let activeSyncId = savedActiveSync ?? credBundle.tauriActiveSyncSourceId ?? null;
+    const explicitlyDisabled = savedActiveSync === null;
+    let activeSyncId: string | null = explicitlyDisabled
+        ? null
+        : (savedActiveSync ?? credBundle.tauriActiveSyncSourceId ?? null);
     if (activeSyncId && !hydratedSources.some(s => s.id === activeSyncId)) {
         activeSyncId = null;
     }
-    if (!activeSyncId) {
+    if (!activeSyncId && !explicitlyDisabled) {
         const candidate = hydratedSources.find(
             s =>
                 s.enabled &&
@@ -641,7 +650,10 @@ export async function startOAuthSourceLogin(input: {
         }
     }
 
-    const oauthMethod = input.discovered.document.auth.find(a => a.type === 'oauth2_pkce');
+    const oauthMethod =
+        input.discovered.document.auth.find(
+            a => a.type === 'oauth2_pkce' && (!input.authScope || a.scope === input.authScope),
+        ) ?? input.discovered.document.auth.find(a => a.type === 'oauth2_pkce');
     if (
         !oauthMethod ||
         !oauthMethod.authorize_url ||
@@ -650,6 +662,7 @@ export async function startOAuthSourceLogin(input: {
     ) {
         throw new Error('Server does not advertise OAuth2 PKCE endpoints');
     }
+    const effectiveAuthScope = input.authScope ?? oauthMethod.scope;
 
     const sourceId = input.existingSourceId || generateSourceId();
     const sourceName =
@@ -675,6 +688,7 @@ export async function startOAuthSourceLogin(input: {
             adminConsoleUrl: input.discovered.adminConsoleUrl,
             capabilities: input.discovered.document.capabilities,
             oauthConfig,
+            authScope: effectiveAuthScope,
             persistWebSession,
             signup: input.signup,
         });
@@ -704,6 +718,7 @@ export async function startOAuthSourceLogin(input: {
         apiBaseUrl: input.discovered.apiBaseUrl,
         adminConsoleUrl: input.discovered.adminConsoleUrl,
         authType: 'oauth2_pkce',
+        authScope: effectiveAuthScope,
         capabilities: input.discovered.document.capabilities,
         oauthConfig,
         credential,
@@ -734,6 +749,7 @@ export async function completeWebOAuthCallbackIfPresent(): Promise<BookSourceCon
         apiBaseUrl: pending.apiBaseUrl,
         adminConsoleUrl: pending.adminConsoleUrl,
         authType: 'oauth2_pkce',
+        authScope: pending.authScope,
         capabilities: pending.capabilities,
         oauthConfig: pending.oauthConfig,
         credential,
@@ -837,13 +853,18 @@ export async function syncNow(options: { refreshCatalog?: boolean } = {}): Promi
     }
     if (inFlightSync) {
         rerunSyncRequested = true;
+        if (options.refreshCatalog) {
+            rerunRefreshCatalog = true;
+        }
         return inFlightSync;
     }
 
     inFlightSync = (async () => {
         const syncSourceId = provider.sourceId;
+        let syncFailed = false;
         syncStore.setState({ syncing: true, lastError: null });
         try {
+            await flushPendingPreferences();
             await flushPendingProgress();
             await flushReadingSession(Date.now(), 5);
 
@@ -922,19 +943,32 @@ export async function syncNow(options: { refreshCatalog?: boolean } = {}): Promi
             await hydrateReadingStats();
 
             const pendingCount = await countPendingSyncItems();
-            syncStore.setState({
-                syncing: false,
-                lastSeq: cursor,
-                lastSyncAt: lastServerTime,
-                pendingCount,
-                lastError: null,
-            });
+            if (syncStore.getState().activeSyncSourceId === syncSourceId) {
+                syncStore.setState({
+                    syncing: false,
+                    lastSeq: cursor,
+                    lastSyncAt: lastServerTime,
+                    pendingCount,
+                    lastError: null,
+                });
+            } else {
+                syncStore.setState({
+                    syncing: false,
+                    pendingCount,
+                    lastError: null,
+                });
+            }
         } catch (err) {
+            syncFailed = true;
             const msg = err instanceof Error ? err.message : 'Sync failed';
             if (err instanceof ProtocolApiError && err.status === 401) {
                 const updated = syncStore.getState().sources.map(s =>
                     s.id === syncSourceId ? { ...s, sessionExpired: true, lastError: msg } : s,
                 );
+                const updatedSource = updated.find(s => s.id === syncSourceId);
+                if (updatedSource) {
+                    providerRegistry.get(syncSourceId)?.updateConfig(updatedSource);
+                }
                 syncStore.setState({
                     sources: updated,
                     syncing: false,
@@ -950,9 +984,12 @@ export async function syncNow(options: { refreshCatalog?: boolean } = {}): Promi
             throw err;
         } finally {
             inFlightSync = null;
-            if (rerunSyncRequested) {
-                rerunSyncRequested = false;
-                void syncNow();
+            const shouldRerun = rerunSyncRequested && !syncFailed && hasActiveSyncSource();
+            const nextRefreshCatalog = rerunRefreshCatalog;
+            rerunSyncRequested = false;
+            rerunRefreshCatalog = false;
+            if (shouldRerun) {
+                void syncNow({ refreshCatalog: nextRefreshCatalog }).catch(() => {});
             }
         }
     })();
@@ -1015,6 +1052,7 @@ export function startBackgroundSyncLifecycle(): void {
     if (typeof document !== 'undefined') {
         document.addEventListener('visibilitychange', () => {
             if (document.visibilityState === 'hidden') {
+                void flushPendingPreferences();
                 void flushPendingProgress();
                 void flushReadingSession(Date.now(), 5);
                 return;

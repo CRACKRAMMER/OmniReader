@@ -93,8 +93,10 @@ export function DeskView({
     };
 
     const handleJumpToAnnotation = async (ann: AnnotationRecord) => {
-        await openBookInReader(ann.bookId);
-        navigateReaderTo(ann.locator, { recordHistory: false, immediate: true });
+        const opened = await openBookInReader(ann.bookId);
+        if (opened) {
+            navigateReaderTo(ann.locator, { recordHistory: false, immediate: true });
+        }
     };
 
     return (

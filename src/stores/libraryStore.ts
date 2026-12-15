@@ -407,6 +407,10 @@ export async function refreshSourceCatalog(sourceId: string): Promise<void> {
         provider.listAllBooks(),
         provider.listLibraries ? provider.listLibraries().catch(() => []) : Promise.resolve([]),
     ]);
+    // Guard against source removal or revocation while the catalog request was in flight
+    if (providerRegistry.get(sourceId) !== provider || !provider.isAuthenticated()) {
+        return;
+    }
     await setCatalogVersion(sourceId, res.catalog_version);
 
     libraryStore.setState(prev => ({
@@ -533,7 +537,12 @@ export async function uploadFileToSource(
     const provider = options.sourceId
         ? providerRegistry.get(options.sourceId)
         : providerRegistry.getWritableProviders()[0];
-    if (!provider || !provider.isAuthenticated()) return null;
+    if (!provider || !provider.isAuthenticated()) {
+        if (options.sourceId) {
+            throw new Error('Target book source is not connected');
+        }
+        return null;
+    }
 
     const writableLibs = getWritableLibrariesForSource(state, provider.sourceId);
     const isMultiLib =
@@ -546,13 +555,23 @@ export async function uploadFileToSource(
         const chosen = options.libraryId
             ? writableLibs.find(l => l.id === options.libraryId)
             : writableLibs[0];
-        if (!chosen) return null;
+        if (!chosen) {
+            if (options.sourceId) {
+                throw new Error('No writable library is available on the selected book source');
+            }
+            return null;
+        }
         targetLibraryId = chosen.id;
     } else {
         const hasLegacyWrite =
             provider.hasCapability('catalog.write.private') ||
             provider.hasCapability('catalog.write.public');
-        if (!hasLegacyWrite) return null;
+        if (!hasLegacyWrite) {
+            if (options.sourceId) {
+                throw new Error('Selected book source does not grant upload permission');
+            }
+            return null;
+        }
     }
 
     const visibility: BookVisibility =
@@ -623,35 +642,40 @@ export async function importWebFiles(
     options: ImportUploadOptions = {},
 ): Promise<BookMeta[]> {
     const imported: BookMeta[] = [];
-    for (const file of files) {
-        const meta = await importWebFile(file);
-        imported.push(meta);
-        if (options.uploadSourceId) {
-            try {
-                const uploaded = await uploadFileToSource(file, {
-                    sourceId: options.uploadSourceId,
-                    libraryId: options.libraryId,
-                    visibility: options.visibility,
-                    contentHash: meta.contentHash,
-                });
-                const provider = providerRegistry.get(options.uploadSourceId);
-                if (
-                    uploaded &&
-                    provider &&
-                    meta.format === 'pdf' &&
-                    meta.coverBlob &&
-                    !uploaded.has_cover
-                ) {
-                    await provider.putBookCover(uploaded.id, meta.coverBlob, true).catch(() => {});
+    try {
+        for (const file of files) {
+            const meta = await importWebFile(file);
+            imported.push(meta);
+            if (options.uploadSourceId) {
+                try {
+                    const uploaded = await uploadFileToSource(file, {
+                        sourceId: options.uploadSourceId,
+                        libraryId: options.libraryId,
+                        visibility: options.visibility,
+                        contentHash: meta.contentHash,
+                    });
+                    const provider = providerRegistry.get(options.uploadSourceId);
+                    if (
+                        uploaded &&
+                        provider &&
+                        meta.format === 'pdf' &&
+                        meta.coverBlob &&
+                        !uploaded.has_cover
+                    ) {
+                        await provider.putBookCover(uploaded.id, meta.coverBlob, true).catch(() => {});
+                    }
+                } catch (err) {
+                    // Local import already succeeded; upload error recorded in uploadQueue.
+                    options.onUploadError?.(err instanceof Error ? err.message : 'Upload failed');
                 }
-            } catch (err) {
-                // Local import already succeeded; upload error recorded in uploadQueue.
-                options.onUploadError?.(err instanceof Error ? err.message : 'Upload failed');
             }
         }
+        return imported;
+    } finally {
+        if (imported.length > 0) {
+            await hydrateLocalLibrary();
+        }
     }
-    await hydrateLocalLibrary();
-    return imported;
 }
 
 export async function importTauriPaths(
@@ -660,35 +684,40 @@ export async function importTauriPaths(
 ): Promise<BookMeta[]> {
     const imported: BookMeta[] = [];
     const wantUpload = Boolean(options.uploadSourceId);
-    for (const path of paths) {
-        const { meta, file } = await importTauriPath(path, undefined, { buildFile: wantUpload });
-        imported.push(meta);
-        if (wantUpload && file && options.uploadSourceId) {
-            try {
-                const uploaded = await uploadFileToSource(file, {
-                    sourceId: options.uploadSourceId,
-                    libraryId: options.libraryId,
-                    visibility: options.visibility,
-                    contentHash: meta.contentHash,
-                });
-                const provider = providerRegistry.get(options.uploadSourceId);
-                if (
-                    uploaded &&
-                    provider &&
-                    meta.format === 'pdf' &&
-                    meta.coverBlob &&
-                    !uploaded.has_cover
-                ) {
-                    await provider.putBookCover(uploaded.id, meta.coverBlob, true).catch(() => {});
+    try {
+        for (const path of paths) {
+            const { meta, file } = await importTauriPath(path, undefined, { buildFile: wantUpload });
+            imported.push(meta);
+            if (wantUpload && file && options.uploadSourceId) {
+                try {
+                    const uploaded = await uploadFileToSource(file, {
+                        sourceId: options.uploadSourceId,
+                        libraryId: options.libraryId,
+                        visibility: options.visibility,
+                        contentHash: meta.contentHash,
+                    });
+                    const provider = providerRegistry.get(options.uploadSourceId);
+                    if (
+                        uploaded &&
+                        provider &&
+                        meta.format === 'pdf' &&
+                        meta.coverBlob &&
+                        !uploaded.has_cover
+                    ) {
+                        await provider.putBookCover(uploaded.id, meta.coverBlob, true).catch(() => {});
+                    }
+                } catch (err) {
+                    // Upload failure already surfaced in queue.
+                    options.onUploadError?.(err instanceof Error ? err.message : 'Upload failed');
                 }
-            } catch (err) {
-                // Upload failure already surfaced in queue.
-                options.onUploadError?.(err instanceof Error ? err.message : 'Upload failed');
             }
         }
+        return imported;
+    } finally {
+        if (imported.length > 0) {
+            await hydrateLocalLibrary();
+        }
     }
-    await hydrateLocalLibrary();
-    return imported;
 }
 
 export async function importUrlToLibrary(
@@ -713,6 +742,8 @@ export async function importUrlToLibrary(
     return meta;
 }
 
+const inflightBookDownloads = new Map<BookId, Promise<BookMeta>>();
+
 export async function ensureBookCachedLocally(
     bookId: BookId,
     options?: { forceRedownload?: boolean },
@@ -720,6 +751,11 @@ export async function ensureBookCachedLocally(
     const local = await getBookMeta(bookId);
     if (local?.hasLocalPayload && !options?.forceRedownload) {
         return local;
+    }
+
+    const existingPromise = inflightBookDownloads.get(bookId);
+    if (existingPromise) {
+        return existingPromise;
     }
 
     const state = libraryStore.getState();
@@ -745,24 +781,30 @@ export async function ensureBookCachedLocally(
         downloadingIds: { ...prev.downloadingIds, [bookId]: 5 },
     }));
 
-    try {
-        const meta = await downloadRemoteBook(targetSourceId, targetCatalogBook, pct => {
-            libraryStore.setState(prev => ({
-                downloadingIds: { ...prev.downloadingIds, [bookId]: pct },
-            }));
-        });
-        await hydrateLocalLibrary();
-        if (meta.format === 'pdf' && !targetCatalogBook.has_cover && meta.coverBlob) {
-            await refreshSourceCatalog(targetSourceId).catch(() => {});
+    const task = (async () => {
+        try {
+            const meta = await downloadRemoteBook(targetSourceId, targetCatalogBook, pct => {
+                libraryStore.setState(prev => ({
+                    downloadingIds: { ...prev.downloadingIds, [bookId]: pct },
+                }));
+            });
+            await hydrateLocalLibrary();
+            if (meta.format === 'pdf' && !targetCatalogBook.has_cover && meta.coverBlob) {
+                await refreshSourceCatalog(targetSourceId).catch(() => {});
+            }
+            return meta;
+        } finally {
+            inflightBookDownloads.delete(bookId);
+            libraryStore.setState(prev => {
+                const next = { ...prev.downloadingIds };
+                delete next[bookId];
+                return { downloadingIds: next };
+            });
         }
-        return meta;
-    } finally {
-        libraryStore.setState(prev => {
-            const next = { ...prev.downloadingIds };
-            delete next[bookId];
-            return { downloadingIds: next };
-        });
-    }
+    })();
+
+    inflightBookDownloads.set(bookId, task);
+    return task;
 }
 
 function findPrimaryCatalogBook(
@@ -800,49 +842,55 @@ export async function updateBookMetadataAndState(
     const primary = findPrimaryCatalogBook(state, bookId);
     const syncedState = state.syncedBookStates[bookId];
 
-    if (existingLocal || primary) {
-        const fallback = primary
-            ? {
-                  contentHash: primary.book.content_hash,
-                  filename: primary.book.filename,
-                  title: primary.book.title,
-                  author: primary.book.author,
-                  description: primary.book.description,
-                  format: primary.book.format,
-                  size: primary.book.size,
-                  pageCount: primary.book.page_count ?? undefined,
-                  readingStatus: syncedState?.reading_status ?? 'unread',
-                  collectionIds: syncedState?.collection_ids ?? [],
-                  tags: primary.book.tags,
-                  addedAt: primary.book.uploaded_at,
-                  lastOpenedAt: 0,
-              }
-            : undefined;
-        await updateLocalBookState(bookId, patch, fallback);
-    }
+    let wroteLocal = false;
+    try {
+        if (existingLocal || primary) {
+            const fallback = primary
+                ? {
+                      contentHash: primary.book.content_hash,
+                      filename: primary.book.filename,
+                      title: primary.book.title,
+                      author: primary.book.author,
+                      description: primary.book.description,
+                      format: primary.book.format,
+                      size: primary.book.size,
+                      pageCount: primary.book.page_count ?? undefined,
+                      readingStatus: syncedState?.reading_status ?? 'unread',
+                      collectionIds: syncedState?.collection_ids ?? [],
+                      tags: primary.book.tags,
+                      addedAt: primary.book.uploaded_at,
+                      lastOpenedAt: 0,
+                  }
+                : undefined;
+            await updateLocalBookState(bookId, patch, fallback);
+            wroteLocal = true;
+        }
 
-    const hasMetadataPatch =
-        patch.title !== undefined ||
-        patch.author !== undefined ||
-        patch.description !== undefined ||
-        patch.tags !== undefined;
+        const hasMetadataPatch =
+            patch.title !== undefined ||
+            patch.author !== undefined ||
+            patch.description !== undefined ||
+            patch.tags !== undefined;
 
-    if (hasMetadataPatch && primary && primary.book.can_edit) {
-        const provider = providerRegistry.get(primary.sourceId);
-        if (provider?.isAuthenticated()) {
-            await provider.patchBook(primary.book.id, {
-                title: patch.title,
-                author: patch.author,
-                description: patch.description,
-                tags: patch.tags,
-            });
-            await refreshSourceCatalog(primary.sourceId).catch(() => {});
+        if (hasMetadataPatch && primary && primary.book.can_edit) {
+            const provider = providerRegistry.get(primary.sourceId);
+            if (provider?.isAuthenticated()) {
+                await provider.patchBook(primary.book.id, {
+                    title: patch.title,
+                    author: patch.author,
+                    description: patch.description,
+                    tags: patch.tags,
+                });
+                await refreshSourceCatalog(primary.sourceId).catch(() => {});
+            }
+        }
+    } finally {
+        if (wroteLocal) {
+            await hydrateLocalLibrary();
+            notifyPendingChanged();
+            notifySyncNeeded();
         }
     }
-
-    await hydrateLocalLibrary();
-    notifyPendingChanged();
-    notifySyncNeeded();
 }
 
 export async function updateBookCustomCover(
@@ -1029,6 +1077,19 @@ export async function deleteBookFromRemote(
         }
         await provider.deleteBook(target.remoteId, libraryId);
         await refreshSourceCatalog(target.sourceId).catch(() => {});
+    }
+
+    // If no remote copies remain and there is no local cached payload, remove the orphaned local BookMeta
+    // so the shelf is never left with an unopenable ghost book.
+    const remainingRemote = Object.values(libraryStore.getState().remoteCatalogs).some(slice =>
+        slice.books.some(b => b.book_key === bookId),
+    );
+    if (!remainingRemote) {
+        const localMeta = await getBookMeta(bookId);
+        if (localMeta && !localMeta.hasLocalPayload) {
+            await deleteLocalBookRecord(bookId);
+            await hydrateLocalLibrary();
+        }
     }
 }
 

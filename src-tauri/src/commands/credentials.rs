@@ -149,6 +149,25 @@ impl CredentialsStore {
             credentials,
         })
     }
+
+    pub fn set_active_sync(
+        &self,
+        source_id: Option<String>,
+    ) -> Result<SourceCredentialsSnapshot, String> {
+        let _guard = self.lock()?;
+        let mut data = self.read_locked()?;
+        data.active_sync_source_id = source_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.write_locked(&data)?;
+
+        let mut credentials: Vec<SourceCredentialEntry> = data.credentials.into_values().collect();
+        credentials.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+        Ok(SourceCredentialsSnapshot {
+            active_sync_source_id: data.active_sync_source_id,
+            credentials,
+        })
+    }
 }
 
 fn enforce_private_dir_mode(dir: &Path) {
@@ -208,6 +227,14 @@ pub fn remove_source_credential(
     store.remove(&source_id)
 }
 
+#[tauri::command]
+pub fn set_active_sync_source(
+    store: tauri::State<'_, CredentialsStore>,
+    source_id: Option<String>,
+) -> Result<SourceCredentialsSnapshot, String> {
+    store.set_active_sync(source_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -254,6 +281,10 @@ mod tests {
                 & 0o777;
             assert_eq!(mode, 0o600);
         }
+
+        let after_clear = store.set_active_sync(None).unwrap();
+        assert_eq!(after_clear.active_sync_source_id, None);
+        assert_eq!(after_clear.credentials.len(), 1);
 
         let after_rm = store.remove("src_1").unwrap();
         assert!(after_rm.credentials.is_empty());

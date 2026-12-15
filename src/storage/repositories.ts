@@ -1262,12 +1262,23 @@ export async function applySyncDelta(
                     s[STORES.KV_SETTINGS].get('reader_preferences'),
                 )) as KvEntry<ReaderPreferences> | undefined;
                 const localUpdatedAt = prefRow?.value?.updatedAt ?? 0;
-                if (deltas.preferences.updated_at >= localUpdatedAt) {
+                if (deltas.preferences.updated_at > localUpdatedAt) {
+                    const incoming = deltas.preferences.preferences;
+                    const localBg = prefRow?.value?.backgroundImage;
+                    const incomingBg = incoming?.backgroundImage;
+                    const preservedBg =
+                        incomingBg &&
+                        !incomingBg.dataUrl &&
+                        incomingBg.enabled !== false &&
+                        localBg?.dataUrl
+                            ? { ...incomingBg, dataUrl: localBg.dataUrl }
+                            : incomingBg;
                     await reqToPromise(
                         s[STORES.KV_SETTINGS].put({
                             key: 'reader_preferences',
                             value: mergeReaderPreferences({
-                                ...deltas.preferences.preferences,
+                                ...incoming,
+                                ...(preservedBg ? { backgroundImage: preservedBg } : {}),
                                 updatedAt: deltas.preferences.updated_at,
                             }),
                         }),

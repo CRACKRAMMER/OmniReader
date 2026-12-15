@@ -1,12 +1,17 @@
+import { useEffect } from 'react';
 import { useI18n } from '../../i18n/index.ts';
 import { useStore } from '../../stores/createStore.ts';
-import { formatDurationCompact, statsStore } from '../../stores/statsStore.ts';
+import { formatDurationCompact, hydrateReadingStats, statsStore } from '../../stores/statsStore.ts';
 import { Badge } from '../ui/Badge.tsx';
 
 export function StatsView({ onOpenBook }: { onOpenBook: (bookId: string) => void }) {
     const { t } = useI18n();
     const stats = useStore(statsStore);
     const maxDaily = Math.max(60, ...stats.dailySeries.map(d => d.durationSec));
+
+    useEffect(() => {
+        void hydrateReadingStats();
+    }, []);
 
     return (
         <div className="flex flex-col gap-6" data-testid="stats-view">

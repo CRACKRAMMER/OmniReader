@@ -79,13 +79,13 @@ export function ImageLightbox({
             </div>
 
             {/* Scrollable / zoomable image stage */}
-            <div className="flex-1 min-h-0 overflow-auto flex items-center justify-center p-4">
+            <div className="flex-1 min-h-0 overflow-auto flex p-4">
                 <img
                     src={image.src}
                     alt={image.alt ?? ''}
                     onClick={handleCycleZoom}
                     data-testid="image-lightbox-img"
-                    className="rounded-lg shadow-2xl select-none transition-transform duration-200 ease-out"
+                    className="m-auto rounded-lg shadow-2xl select-none transition-transform duration-200 ease-out"
                     style={{
                         maxWidth: zoom === 1 ? '100%' : 'none',
                         maxHeight: zoom === 1 ? '100%' : 'none',

@@ -91,6 +91,16 @@ export function App() {
                 if (gdriveConnected && !cancelled) {
                     pushToast(`Connected: ${gdriveConnected}`, 'success');
                 }
+            } catch (err) {
+                if (!cancelled) {
+                    pushToast(
+                        err instanceof Error ? err.message : 'Google Drive sign-in failed',
+                        'error',
+                    );
+                }
+            }
+            if (cancelled) return;
+            try {
                 const oauthConnected = await completeWebOAuthCallbackIfPresent();
                 if (oauthConnected && !cancelled) {
                     pushToast(`Connected: ${oauthConnected.name}`, 'success');
@@ -137,7 +147,7 @@ export function App() {
                 return;
             }
             if (importOpen) {
-                setImportOpen(false);
+                handleSetImportOpen(false);
                 e.preventDefault();
                 return;
             }

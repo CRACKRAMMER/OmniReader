@@ -288,6 +288,9 @@ export async function syncWithWebDav(params: {
             },
             params.fetchImpl,
         );
+        if (!idxRes.ok && idxRes.status !== 404) {
+            throw new Error(`WebDAV book index fetch failed (HTTP ${idxRes.status})`);
+        }
         if (idxRes.ok && idxRes.bytes.byteLength > 0) {
             try {
                 const parsed = JSON.parse(idxRes.text()) as CloudBookIndexFile;
@@ -371,7 +374,7 @@ export async function syncWithWebDav(params: {
 
         if (indexChanged) {
             remoteIndex.updated_at = Date.now();
-            await cloudHttpRequest(
+            const putIdxRes = await cloudHttpRequest(
                 {
                     url: indexUrl,
                     method: 'PUT',
@@ -383,6 +386,9 @@ export async function syncWithWebDav(params: {
                 },
                 params.fetchImpl,
             );
+            if (!putIdxRes.ok && putIdxRes.status !== 201 && putIdxRes.status !== 204) {
+                throw new Error(`WebDAV book index upload failed (HTTP ${putIdxRes.status})`);
+            }
         }
     }
 

@@ -135,6 +135,7 @@ function PdfPageCanvas({
     const pageWrapRef = useRef<HTMLDivElement | null>(null);
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const textLayerRef = useRef<HTMLDivElement | null>(null);
+    const activeRenderPromiseRef = useRef<Promise<void>>(Promise.resolve());
     const [actualSize, setActualSize] = useState<{ width: number; height: number } | null>(null);
     const onPageMetricsRef = useRef(onPageMetrics);
     useEffect(() => {
@@ -148,6 +149,10 @@ function PdfPageCanvas({
 
         const run = async () => {
             try {
+                // Ensure any previous cancelled render on the same canvas has fully settled
+                await activeRenderPromiseRef.current.catch(() => {});
+                if (cancelled) return;
+
                 const page = await pdf.getPage(pageIndex + 1);
                 if (cancelled) return;
                 const baseVp = page.getViewport({ scale: 1 });
@@ -162,6 +167,9 @@ function PdfPageCanvas({
                 const canvas = canvasRef.current;
                 const textLayerEl = textLayerRef.current;
                 if (!canvas || !textLayerEl) return;
+
+                // Clear stale previous page's text layer immediately before starting the new render
+                textLayerEl.replaceChildren();
 
                 const MAX_PDF_CANVAS_PIXELS = 10_000_000;
                 const rawDpr = Math.min(3, window.devicePixelRatio || 1);
@@ -186,6 +194,7 @@ function PdfPageCanvas({
                     viewport,
                     transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
                 });
+                activeRenderPromiseRef.current = renderTask.promise.catch(() => {});
                 await renderTask.promise;
                 if (cancelled) return;
 
@@ -546,7 +555,6 @@ export const PdfRenderer = forwardRef<
     // Lazy full-text extraction: only runs when user actually opens the Search drawer
     useEffect(() => {
         if (!extractTextRequested || !pdfDoc || textExtractedDocRef.current === pdfDoc) return;
-        textExtractedDocRef.current = pdfDoc;
         let cancelled = false;
 
         void (async () => {
@@ -573,6 +581,7 @@ export const PdfRenderer = forwardRef<
                 }
             }
             if (!cancelled) {
+                textExtractedDocRef.current = pdfDoc;
                 callbacksRef.current.onPageTextsLoaded(pageTexts);
             }
         })();
@@ -744,7 +753,7 @@ export const PdfRenderer = forwardRef<
                     emitPageProgress(bestIdx);
                 }
             },
-            { root: rootEl, threshold: [0.25, 0.5, 0.75] },
+            { root: rootEl, threshold: [0.01, 0.1, 0.25, 0.5, 0.75] },
         );
 
         for (let i = 0; i < numPages; i++) {
@@ -885,6 +894,10 @@ export const PdfRenderer = forwardRef<
                     const start = touchStartRef.current;
                     touchStartRef.current = null;
                     if (!start || e.changedTouches.length === 0) return;
+                    const sel = window.getSelection();
+                    if (sel && !sel.isCollapsed) return;
+                    const stageEl = stageRef.current;
+                    if (stageEl && stageEl.scrollWidth > stageEl.clientWidth + 4) return;
                     const dx = e.changedTouches[0].clientX - start.x;
                     const dy = e.changedTouches[0].clientY - start.y;
                     const swipe = resolveHorizontalSwipe(dx, dy, { isVerticalRtl: false });
@@ -945,6 +958,7 @@ export const PdfRenderer = forwardRef<
                 ) : (
                     <div className="min-h-full flex items-center justify-center gap-6">
                         <PdfPageCanvas
+                            key={`left:${spreadLeft}`}
                             pdf={pdfDoc}
                             pageIndex={spreadLeft}
                             numPages={numPages}
@@ -959,6 +973,7 @@ export const PdfRenderer = forwardRef<
                         />
                         {spreadRight !== null && rightDims ? (
                             <PdfPageCanvas
+                                key={`right:${spreadRight}`}
                                 pdf={pdfDoc}
                                 pageIndex={spreadRight}
                                 numPages={numPages}

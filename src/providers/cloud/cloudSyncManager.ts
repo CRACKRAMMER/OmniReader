@@ -73,9 +73,22 @@ export async function saveAndTestWebDavConfig(input: {
     syncBookFiles: boolean;
 }): Promise<{ entriesCount: number }> {
     const existingCred = await getCloudCredential(WEBDAV_CRED_ID);
-    const effectivePassword = input.password || existingCred?.access_token || '';
+    const trimmedUrl = input.url.trim();
+    const trimmedUser = input.username.trim();
+    let canReusePassword = false;
+    if (!input.password && existingCred?.access_token && existingCred.base_url) {
+        try {
+            const nextOrigin = new URL(trimmedUrl).origin;
+            const prevOrigin = new URL(existingCred.base_url).origin;
+            canReusePassword =
+                nextOrigin === prevOrigin && (existingCred.user_name ?? '') === trimmedUser;
+        } catch {
+            canReusePassword = false;
+        }
+    }
+    const effectivePassword = input.password || (canReusePassword ? existingCred?.access_token : '') || '';
     const testRes = await testWebDavConnection(
-        { url: input.url.trim(), username: input.username.trim() },
+        { url: trimmedUrl, username: trimmedUser },
         effectivePassword,
     );
 

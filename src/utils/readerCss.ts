@@ -4,10 +4,10 @@ const SAFE_FALLBACK_FONT_FAMILY =
     "Georgia, 'Noto Serif SC', 'Source Han Serif SC', 'Noto Serif TC', 'Source Han Serif TC', serif";
 
 const SAFE_DATA_FONT_URL_RE =
-    /^data:(?:font\/(?:ttf|otf|woff|woff2|sfnt)|application\/(?:x-font-(?:ttf|otf|woff|woff2)|font-(?:woff|woff2|sfnt)|vnd\.ms-fontobject|octet-stream));base64,[A-Za-z0-9+/=\s]+$/i;
+    /^data:(?:font\/(?:ttf|otf|woff|woff2|sfnt|truetype|opentype)|application\/(?:x-font-(?:ttf|otf|truetype|opentype|woff|woff2)|font-(?:woff|woff2|sfnt)|vnd\.ms-(?:fontobject|opentype)|octet-stream));base64,[A-Za-z0-9+/=\s]+$/i;
 
 const SAFE_CSS_DATA_URI_RE =
-    /^data:(?:image\/(?:png|jpeg|jpg|gif|webp|avif)|font\/(?:ttf|otf|woff|woff2|sfnt)|application\/(?:x-font-(?:ttf|otf|woff|woff2)|font-(?:woff|woff2|sfnt)|vnd\.ms-fontobject));base64,[A-Za-z0-9+/=\s]+$/i;
+    /^data:(?:image\/(?:png|jpeg|jpg|gif|webp|avif)|font\/(?:ttf|otf|woff|woff2|sfnt|truetype|opentype)|application\/(?:x-font-(?:ttf|otf|truetype|opentype|woff|woff2)|font-(?:woff|woff2|sfnt)|vnd\.ms-(?:fontobject|opentype)));base64,[A-Za-z0-9+/=\s]+$/i;
 
 function stripStyleBreakout(css: string): string {
     let prev = '';
@@ -74,7 +74,7 @@ export function buildImportedFontFaceCss(fonts: ImportedFont[]): string {
         .filter(f => isSafeImportedFontDataUrl(f.dataUrl))
         .map(f => {
             const safeName = stripStyleBreakout(f.name)
-                .replace(/["\\\r\n;{}<>]/g, '')
+                .replace(/[^a-zA-Z0-9\u00A0-\uFFFF _.-]/g, '')
                 .trim();
             if (!safeName) return '';
             return `@font-face { font-family: "${safeName}"; src: url("${f.dataUrl.trim()}"); font-display: swap; }`;
@@ -170,14 +170,54 @@ function sanitizeFontFaceRule(cssText: string): string {
     return `@font-face { ${inner} }`;
 }
 
+function splitTopLevelCommas(selectorText: string): string[] {
+    const parts: string[] = [];
+    let current = '';
+    let parenDepth = 0;
+    let bracketDepth = 0;
+    let quote: '"' | "'" | null = null;
+    for (let i = 0; i < selectorText.length; i++) {
+        const ch = selectorText[i];
+        if (quote) {
+            current += ch;
+            if (ch === '\\' && i + 1 < selectorText.length) {
+                current += selectorText[++i];
+            } else if (ch === quote) {
+                quote = null;
+            }
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            quote = ch;
+            current += ch;
+            continue;
+        }
+        if (ch === '(') parenDepth++;
+        else if (ch === ')' && parenDepth > 0) parenDepth--;
+        else if (ch === '[') bracketDepth++;
+        else if (ch === ']' && bracketDepth > 0) bracketDepth--;
+        if (ch === ',' && parenDepth === 0 && bracketDepth === 0) {
+            parts.push(current);
+            current = '';
+            continue;
+        }
+        current += ch;
+    }
+    if (current) parts.push(current);
+    return parts;
+}
+
 function scopeSelectors(selectorText: string, scopeSelector: string): string {
-    return selectorText
-        .split(',')
+    return splitTopLevelCommas(selectorText)
         .map(selector => {
-            const clean = stripStyleBreakout(selector)
-                .trim()
-                .replace(/^(?:html|body|:root)\b\s*/i, '');
-            return clean ? `${scopeSelector} ${clean}` : scopeSelector;
+            const trimmed = stripStyleBreakout(selector).trim();
+            const rootPseudoMatch = trimmed.match(/^(?:html|body|:root)(:[\s\S]*)$/i);
+            if (rootPseudoMatch) {
+                return `${scopeSelector}${rootPseudoMatch[1]}`;
+            }
+            const clean = trimmed.replace(/^(?:html|body|:root)\b\s*/i, '');
+            if (!clean) return scopeSelector;
+            return `${scopeSelector} ${clean}`;
         })
         .join(', ');
 }

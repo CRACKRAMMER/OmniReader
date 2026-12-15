@@ -72,9 +72,11 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             file_reader::get_file_size,
             file_reader::read_file_bytes,
+            file_reader::save_export_file,
             credentials::get_source_credentials,
             credentials::save_source_credential,
             credentials::remove_source_credential,
+            credentials::set_active_sync_source,
             http_proxy::native_http_request,
             oauth_loopback::start_oauth_loopback,
             oauth_loopback::cancel_oauth_loopback,

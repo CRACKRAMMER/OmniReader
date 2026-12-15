@@ -116,7 +116,18 @@ export async function runTx<T>(
         tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
         tx.onerror = () => reject(tx.error ?? new Error('IndexedDB transaction failed'));
     });
-    const result = await executor(map);
+    let result: T;
+    try {
+        result = await executor(map);
+    } catch (err) {
+        completion.catch(() => {});
+        try {
+            tx.abort();
+        } catch {
+            // Transaction may already be finished/aborted
+        }
+        throw err;
+    }
     await completion;
     return result;
 }

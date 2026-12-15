@@ -47,9 +47,17 @@ export function TtsControlBar({
     const [rate, setRate] = useState<number>(1.0);
     const [status, setStatus] = useState<'idle' | 'playing' | 'paused'>('idle');
     const [segmentIdx, setSegmentIdx] = useState<number>(0);
+    const [trackedChapter, setTrackedChapter] = useState<number>(chapterIndex);
+
+    if (trackedChapter !== chapterIndex) {
+        setTrackedChapter(chapterIndex);
+        setSegmentIdx(0);
+        setStatus('idle');
+    }
 
     const runIdRef = useRef(0);
-    const autoStartedRef = useRef(false);
+    const autoStartedChapterRef = useRef<number | null>(null);
+    const prevChapterRef = useRef<number>(chapterIndex);
     const onChapterFinishedRef = useRef(onChapterFinished);
     useEffect(() => {
         onChapterFinishedRef.current = onChapterFinished;
@@ -150,15 +158,37 @@ export function TtsControlBar({
         [supported, segments, rate, selectedVoiceUri, voices, textScript],
     );
 
-    // Auto-start playback when seamlessly advancing from previous chapter
+    const speakFromRef = useRef(speakFrom);
     useEffect(() => {
-        if (!open || !autoPlay || autoStartedRef.current || !supported || segments.length === 0) {
+        speakFromRef.current = speakFrom;
+    }, [speakFrom]);
+
+    // Cancel active browser speech when chapter changes while preserving rate & voice
+    useEffect(() => {
+        if (prevChapterRef.current === chapterIndex) return;
+        prevChapterRef.current = chapterIndex;
+        autoStartedChapterRef.current = null;
+        cancelBrowserSpeech();
+    }, [chapterIndex, cancelBrowserSpeech]);
+
+    // Auto-start playback when seamlessly advancing from previous chapter
+    // Uses speakFromRef so async browser voiceschanged updates never cancel the timer.
+    useEffect(() => {
+        if (
+            !open ||
+            !autoPlay ||
+            autoStartedChapterRef.current === chapterIndex ||
+            !supported ||
+            segments.length === 0
+        ) {
             return;
         }
-        autoStartedRef.current = true;
-        const timer = setTimeout(() => speakFrom(0), 120);
+        const timer = setTimeout(() => {
+            autoStartedChapterRef.current = chapterIndex;
+            speakFromRef.current(0);
+        }, 120);
         return () => clearTimeout(timer);
-    }, [open, autoPlay, supported, segments.length, speakFrom]);
+    }, [open, autoPlay, chapterIndex, supported, segments.length]);
 
     const handleTogglePlay = () => {
         if (!supported || segments.length === 0) return;

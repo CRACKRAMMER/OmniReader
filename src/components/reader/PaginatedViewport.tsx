@@ -474,15 +474,15 @@ export const PaginatedViewport = forwardRef<
         const layoutOnlyChanged =
             !isInitialMount && !chapterChanged && !explicitSeekChanged && prev.layoutSignature !== layoutSignature;
 
-        lastAppliedStateRef.current = {
-            contentKey,
-            layoutSignature,
-            seekNonce: nextNonce,
-        };
-
         const preserved = layoutOnlyChanged ? { ...lastVisibleAnchorRef.current } : null;
 
         const raf = requestAnimationFrame(() => {
+            lastAppliedStateRef.current = {
+                contentKey,
+                layoutSignature,
+                seekNonce: nextNonce,
+            };
+
             if (layoutOnlyChanged && preserved) {
                 measureAndSync(preserved.fraction, preserved.blockIndex, {
                     instant: true,

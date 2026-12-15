@@ -95,7 +95,7 @@ export const MdRenderer = forwardRef<
     const scrollRef = useRef<HTMLDivElement | null>(null);
     const proseRef = useRef<HTMLDivElement | null>(null);
     const paginatedRef = useRef<PaginatedViewportHandle | null>(null);
-    const lastNavNonce = useRef(-1);
+    const lastNavNonce = useRef(navigationCommand?.nonce ?? -1);
     const localSeekNonceRef = useRef(1000);
     const lastAppliedScrollSeekKeyRef = useRef('');
     const liveAnchorRef = useRef<ReadingAnchor>({
@@ -158,14 +158,16 @@ export const MdRenderer = forwardRef<
         const root = proseRef.current;
         if (!root) return;
         let blockIdx = 0;
+        let headingIdx = 0;
         for (const child of Array.from(root.children)) {
             if (child instanceof HTMLElement) {
                 child.setAttribute('data-block-index', String(blockIdx++));
+                if (/^H[1-3]$/.test(child.tagName)) {
+                    child.setAttribute('data-md-toc-id', `md-toc-${headingIdx++}`);
+                } else {
+                    child.removeAttribute('data-md-toc-id');
+                }
             }
-        }
-        let headingIdx = 0;
-        for (const heading of root.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6')) {
-            heading.setAttribute('data-md-toc-id', `md-toc-${headingIdx++}`);
         }
     }, []);
 
@@ -275,9 +277,9 @@ export const MdRenderer = forwardRef<
 
         const seekKey = `${seekState.nonce}:${isPaginated}:${isVerticalRtl}`;
         if (lastAppliedScrollSeekKeyRef.current === seekKey) return;
-        lastAppliedScrollSeekKeyRef.current = seekKey;
 
         const raf = requestAnimationFrame(() => {
+            lastAppliedScrollSeekKeyRef.current = seekKey;
             tagBlockStructure();
             const frac =
                 seekState.fraction !== undefined && seekState.fraction > 0 ? seekState.fraction : 0;
@@ -483,9 +485,32 @@ export const MdRenderer = forwardRef<
                 });
                 return;
             }
-            const host =
-                proseRef.current?.closest<HTMLElement>('[data-testid="paginated-viewport"]') ?? null;
-            const visible = resolveVisibleHeading(host);
+            // Transform-invariant heading lookup using info.blockIndex (immune to 260ms turn transition)
+            let visible: { title?: string; snippet?: string; blockIndex?: number } = {};
+            const root = proseRef.current;
+            if (root) {
+                const headings = Array.from(root.querySelectorAll<HTMLElement>('[data-md-toc-id]'));
+                let chosen: HTMLElement | null = null;
+                for (const h of headings) {
+                    const bIdxAttr = h.getAttribute('data-block-index');
+                    const bIdx = bIdxAttr !== null ? Number(bIdxAttr) : -1;
+                    if (bIdx >= 0 && bIdx <= info.blockIndex) {
+                        chosen = h;
+                    } else if (bIdx > info.blockIndex) {
+                        break;
+                    }
+                }
+                const pick = chosen ?? headings[0] ?? null;
+                if (pick) {
+                    const tocId = pick.getAttribute('data-md-toc-id') ?? undefined;
+                    const bIdxAttr = pick.getAttribute('data-block-index');
+                    visible = {
+                        title: pick.textContent?.trim() || undefined,
+                        snippet: tocId ? `#${tocId}` : undefined,
+                        blockIndex: bIdxAttr !== null ? Number(bIdxAttr) : undefined,
+                    };
+                }
+            }
             onProgressChange({
                 chapterIndex: 0,
                 blockIndex: info.blockIndex,
@@ -496,7 +521,7 @@ export const MdRenderer = forwardRef<
                 snippet: visible.snippet,
             });
         },
-        [onPageMetricsChange, onProgressChange, resolveVisibleHeading],
+        [onPageMetricsChange, onProgressChange],
     );
 
     const stepPrev = useCallback(() => {
@@ -596,6 +621,7 @@ export const MdRenderer = forwardRef<
 
     const contentEl = (
         <div
+            key={`${markdown.length}:${textScript}:${scriptRevision}:${isVerticalRtl}`}
             ref={proseRef}
             onMouseUp={emitCurrentSelection}
             onTouchStart={e => {
@@ -636,7 +662,7 @@ export const MdRenderer = forwardRef<
                 if (longPressTimerRef.current) clearTimeout(longPressTimerRef.current);
                 longPressStartRef.current = null;
             }}
-            onClick={handleContainerClick}
+            onClick={isPaginated ? handleContainerClick : undefined}
             data-testid="md-reader-content"
             data-writing-direction={writingDirection}
             data-text-script={textScript}
@@ -657,7 +683,7 @@ export const MdRenderer = forwardRef<
                 paddingLeft: `${marginLeft}px`,
                 paddingRight: `${marginRight}px`,
                 transform:
-                    !isVerticalRtl && Math.abs(fontScaleX - 1) > 0.005
+                    !isPaginated && !isVerticalRtl && Math.abs(fontScaleX - 1) > 0.005
                         ? `scaleX(${fontScaleX})`
                         : undefined,
                 transformOrigin: 'top center',
@@ -715,7 +741,7 @@ export const MdRenderer = forwardRef<
         </div>
     );
 
-    const layoutKey = `${textScript}:${scriptRevision}:${preferences.fontSize}:${fontWeight}:${fontScaleX}:${letterSpacing}:${preferences.lineHeight}:${marginTop}:${marginBottom}:${marginLeft}:${marginRight}`;
+    const layoutKey = `${textScript}:${scriptRevision}:${safeFontFamily}:${preferences.fontSize}:${fontWeight}:${fontScaleX}:${letterSpacing}:${preferences.lineHeight}:${marginTop}:${marginBottom}:${marginLeft}:${marginRight}:${scopedCss}`;
 
     return (
         <div className="relative flex-1 min-h-0 flex flex-col">
@@ -753,6 +779,7 @@ export const MdRenderer = forwardRef<
                 <div
                     ref={scrollRef}
                     onScroll={handleScroll}
+                    onClick={handleContainerClick}
                     onTouchStart={e => {
                         if (e.touches.length === 1) {
                             scrollTouchRef.current = {

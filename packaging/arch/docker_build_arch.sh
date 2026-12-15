@@ -8,7 +8,7 @@ OUT_DIR="${OUT_DIR:-/out}"
 REPO_NAME="${REPO_NAME:-crackrammer}"
 ARCH="${ARCH:-$(uname -m)}"
 PAGES_URL="${PAGES_URL:-https://crackrammer.github.io/arch-repo}"
-PKG_VERSION="${PKG_VERSION:-2.1.1}"
+PKG_VERSION="${PKG_VERSION:-2.1.2}"
 SOURCE_COMMIT="${SOURCE_COMMIT:-}"
 
 echo "==> Updating Arch Linux keyring and installing build dependencies"
