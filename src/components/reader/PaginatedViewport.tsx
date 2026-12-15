@@ -18,11 +18,26 @@ import {
     resolveFlickSwipe,
     resolveTapAction,
 } from '../../utils/readerGestures.ts';
+import {
+    capturePaginatedAnchorAtWindow,
+    findVerticalPageIndex,
+    measureVerticalRtlPageStops,
+    resolvePaginatedElementDistance,
+    type VerticalPageStop,
+} from '../../utils/readingAnchor.ts';
 
 export interface PaginatedViewportHandle {
     prevPage: () => void;
     nextPage: () => void;
     goToSpread: (pageIndex: number) => void;
+}
+
+export interface PaginatedPageInfo {
+    page: number;
+    totalPages: number;
+    fraction: number;
+    blockIndex: number;
+    blockOffsetRatio: number;
 }
 
 interface TouchSample {
@@ -41,12 +56,16 @@ export const PaginatedViewport = forwardRef<
         tapZoneRightRatio?: number;
         canGoPrev?: boolean;
         canGoNext?: boolean;
+        /** Identifies the chapter/document content; changing it resets/seeks to the new chapter. */
         contentKey: string;
+        /** Identifies layout/typography settings (fontSize, margins, script, etc.) that reflow without resetting to page 1. */
+        layoutKey?: string;
         seekFraction?: number;
         seekBlockIndex?: number;
+        seekBlockOffsetRatio?: number;
         seekAnchor?: string;
         seekNonce?: number;
-        onPageInfoChange?: (info: { page: number; totalPages: number; fraction: number }) => void;
+        onPageInfoChange?: (info: PaginatedPageInfo) => void;
         onBoundaryPrev?: () => void;
         onBoundaryNext?: () => void;
         onCenterTap?: () => void;
@@ -63,8 +82,10 @@ export const PaginatedViewport = forwardRef<
         canGoPrev = false,
         canGoNext = false,
         contentKey,
+        layoutKey = '',
         seekFraction,
         seekBlockIndex,
+        seekBlockOffsetRatio,
         seekAnchor,
         seekNonce,
         onPageInfoChange,
@@ -77,6 +98,7 @@ export const PaginatedViewport = forwardRef<
 ) {
     const isVerticalRtl = writingDirection === 'vertical-rl';
     const viewportRef = useRef<HTMLDivElement | null>(null);
+    const clipStageRef = useRef<HTMLDivElement | null>(null);
     const columnsRef = useRef<HTMLDivElement | null>(null);
     const dragOverlayRef = useRef<HTMLDivElement | null>(null);
     const dragFoldRef = useRef<HTMLDivElement | null>(null);
@@ -110,12 +132,26 @@ export const PaginatedViewport = forwardRef<
         lastDragDx: number;
     } | null>(null);
     const lastSwipeAtRef = useRef(0);
-    const lastAppliedLayoutKeyRef = useRef<string>('');
+    const lastAppliedStateRef = useRef<{
+        contentKey: string;
+        layoutSignature: string;
+        seekNonce: number;
+    } | null>(null);
     const lastSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
     const currentPageRef = useRef(0);
     const totalPagesRef = useRef(1);
     const strideRef = useRef(832);
     const widthRef = useRef(800);
+    const verticalStopsRef = useRef<VerticalPageStop[]>([{ start: 0, width: 800 }]);
+    const lastVisibleAnchorRef = useRef<{
+        blockIndex: number;
+        blockOffsetRatio: number;
+        fraction: number;
+    }>({
+        blockIndex: seekBlockIndex ?? 0,
+        blockOffsetRatio: seekBlockOffsetRatio ?? 0,
+        fraction: seekFraction ?? 0,
+    });
 
     const [turnPulse, setTurnPulse] = useState<{ dir: -1 | 1; id: number } | null>(null);
     const [metrics, setMetrics] = useState({
@@ -125,24 +161,50 @@ export const PaginatedViewport = forwardRef<
         gap: 32,
         page: 0,
         totalPages: 1,
+        translateX: 0,
+        clipLeftPx: 0,
     });
 
-    const getTransitionRule = useCallback(
-        (anim: PageTurnAnimation): string => {
-            if (anim === 'none') return 'none';
-            if (anim === 'cover') return 'transform 260ms cubic-bezier(0.16, 1, 0.3, 1)';
-            if (anim === 'simulation') return 'transform 300ms cubic-bezier(0.22, 1, 0.36, 1)';
-            return 'transform 260ms cubic-bezier(0.22, 1, 0.36, 1)';
+    const getTransitionRule = useCallback((anim: PageTurnAnimation): string => {
+        if (anim === 'none') return 'none';
+        if (anim === 'cover') return 'transform 260ms cubic-bezier(0.16, 1, 0.3, 1)';
+        if (anim === 'simulation') return 'transform 300ms cubic-bezier(0.22, 1, 0.36, 1)';
+        return 'transform 260ms cubic-bezier(0.22, 1, 0.36, 1)';
+    }, []);
+
+    const getPageWindow = useCallback(
+        (page: number): { start: number; width: number; translateX: number; clipLeftPx: number } => {
+            if (isVerticalRtl) {
+                const stops = verticalStopsRef.current;
+                const stop = stops[Math.min(Math.max(0, page), stops.length - 1)] ?? {
+                    start: page * widthRef.current,
+                    width: widthRef.current,
+                };
+                const clipLeftPx = Math.max(0, widthRef.current - stop.width);
+                return {
+                    start: stop.start,
+                    width: stop.width,
+                    translateX: stop.start,
+                    clipLeftPx,
+                };
+            }
+            const stride = strideRef.current;
+            const start = page * stride;
+            return {
+                start,
+                width: widthRef.current,
+                translateX: -start,
+                clipLeftPx: 0,
+            };
         },
-        [],
+        [isVerticalRtl],
     );
 
     const applyTransformDirect = useCallback(
         (page: number, dragDx = 0, animate = true) => {
             const colEl = columnsRef.current;
             if (!colEl) return;
-            const stride = strideRef.current;
-            const base = isVerticalRtl ? page * stride : -(page * stride);
+            const win = getPageWindow(page);
             const effectiveDrag = animation === 'none' ? 0 : dragDx;
             const tilt =
                 animation === 'simulation' && effectiveDrag !== 0
@@ -153,11 +215,50 @@ export const PaginatedViewport = forwardRef<
                     : 0;
             colEl.style.transition =
                 animate && effectiveDrag === 0 ? getTransitionRule(animation) : 'none';
-            colEl.style.transform = `translate3d(${base + effectiveDrag}px, 0, 0)${
+            colEl.style.transform = `translate3d(${win.translateX + effectiveDrag}px, 0, 0)${
                 tilt ? ` rotateY(${tilt}deg)` : ''
             }`;
+
+            if (clipStageRef.current) {
+                if (isVerticalRtl && effectiveDrag === 0 && win.clipLeftPx > 0) {
+                    clipStageRef.current.style.clipPath = `inset(0 0 0 ${win.clipLeftPx}px)`;
+                } else {
+                    clipStageRef.current.style.clipPath = '';
+                }
+            }
         },
-        [animation, getTransitionRule, isVerticalRtl],
+        [animation, getPageWindow, getTransitionRule, isVerticalRtl],
+    );
+
+    const emitCurrentPageInfo = useCallback(
+        (page: number, totalPages: number) => {
+            const fraction = totalPages <= 1 ? 0 : page / (totalPages - 1);
+            const colEl = columnsRef.current;
+            let blockIndex = lastVisibleAnchorRef.current.blockIndex;
+            let blockOffsetRatio = lastVisibleAnchorRef.current.blockOffsetRatio;
+            if (colEl) {
+                const win = getPageWindow(page);
+                const captured = capturePaginatedAnchorAtWindow(
+                    colEl,
+                    win.start,
+                    win.width,
+                    0,
+                    isVerticalRtl,
+                    fraction,
+                );
+                blockIndex = captured.blockIndex;
+                blockOffsetRatio = captured.blockOffsetRatio;
+            }
+            lastVisibleAnchorRef.current = { blockIndex, blockOffsetRatio, fraction };
+            callbacksRef.current.onPageInfoChange?.({
+                page,
+                totalPages,
+                fraction,
+                blockIndex,
+                blockOffsetRatio,
+            });
+        },
+        [getPageWindow, isVerticalRtl],
     );
 
     const updateDragVisualDirect = useCallback(
@@ -210,7 +311,12 @@ export const PaginatedViewport = forwardRef<
         (
             targetFraction?: number,
             targetBlock?: number,
-            options: { instant?: boolean; resetToStart?: boolean; targetAnchor?: string } = {},
+            options: {
+                instant?: boolean;
+                resetToStart?: boolean;
+                targetAnchor?: string;
+                targetBlockOffsetRatio?: number;
+            } = {},
         ) => {
             const vp = viewportRef.current;
             const colEl = columnsRef.current;
@@ -225,7 +331,10 @@ export const PaginatedViewport = forwardRef<
                     );
                     if (byToc) return byToc;
                 }
-                if (targetBlock !== undefined && targetBlock > 0) {
+                const hasBlockTarget =
+                    targetBlock !== undefined &&
+                    (targetBlock > 0 || (options.targetBlockOffsetRatio ?? 0) > 0.01);
+                if (hasBlockTarget) {
                     return colEl.querySelector<HTMLElement>(`[data-block-index="${targetBlock}"]`);
                 }
                 return null;
@@ -252,21 +361,22 @@ export const PaginatedViewport = forwardRef<
 
                 gap = 0;
                 stride = width;
-                const rawScrollWidth = Math.max(width, colEl.scrollWidth);
-                totalPages = Math.max(1, Math.ceil(rawScrollWidth / stride));
+                const stops = measureVerticalRtlPageStops(colEl, width);
+                verticalStopsRef.current = stops;
+                totalPages = stops.length;
                 nextPage = options.resetToStart
                     ? 0
                     : Math.min(currentPageRef.current, totalPages - 1);
 
                 const targetEl = findTargetEl();
                 if (targetEl) {
-                    const colRect = colEl.getBoundingClientRect();
-                    const elRect = targetEl.getBoundingClientRect();
-                    const distFromRight = Math.max(0, colRect.right - elRect.right);
-                    nextPage = Math.max(
-                        0,
-                        Math.min(totalPages - 1, Math.floor(distFromRight / stride)),
+                    const distFromRight = resolvePaginatedElementDistance(
+                        colEl,
+                        targetEl,
+                        true,
+                        options.targetBlockOffsetRatio ?? 0,
                     );
+                    nextPage = findVerticalPageIndex(stops, distFromRight);
                 } else if (targetFraction !== undefined) {
                     const clamped = Math.max(0, Math.min(1, targetFraction));
                     nextPage =
@@ -299,12 +409,15 @@ export const PaginatedViewport = forwardRef<
 
                 const targetEl = findTargetEl();
                 if (targetEl) {
-                    const colRect = colEl.getBoundingClientRect();
-                    const elRect = targetEl.getBoundingClientRect();
-                    const relativeX = elRect.left - colRect.left;
+                    const relativeX = resolvePaginatedElementDistance(
+                        colEl,
+                        targetEl,
+                        false,
+                        options.targetBlockOffsetRatio ?? 0,
+                    );
                     nextPage = Math.max(
                         0,
-                        Math.min(totalPages - 1, Math.floor(Math.max(0, relativeX) / stride)),
+                        Math.min(totalPages - 1, Math.floor(Math.max(0, relativeX + 2) / stride)),
                     );
                 } else if (targetFraction !== undefined) {
                     const clamped = Math.max(0, Math.min(1, targetFraction));
@@ -319,8 +432,8 @@ export const PaginatedViewport = forwardRef<
             currentPageRef.current = nextPage;
             totalPagesRef.current = totalPages;
 
-            // Land cleanly without backward multi-page animation when swapping chapters/layouts
             applyTransformDirect(nextPage, 0, !options.instant);
+            const win = getPageWindow(nextPage);
 
             setMetrics({
                 width,
@@ -329,47 +442,82 @@ export const PaginatedViewport = forwardRef<
                 gap,
                 page: nextPage,
                 totalPages,
+                translateX: win.translateX,
+                clipLeftPx: win.clipLeftPx,
             });
 
-            const fraction = totalPages <= 1 ? 0 : nextPage / (totalPages - 1);
-            callbacksRef.current.onPageInfoChange?.({ page: nextPage, totalPages, fraction });
+            emitCurrentPageInfo(nextPage, totalPages);
         },
-        [mode, isVerticalRtl, applyTransformDirect],
+        [mode, isVerticalRtl, applyTransformDirect, getPageWindow, emitCurrentPageInfo],
     );
 
-    // Unified deterministic layout + seek pass (eliminates race condition on chapter switch!)
+    // Deterministic layout + seek pass:
+    // - Chapter change / explicit seekNonce -> seek to requested target
+    // - Typography / layout / mode / direction reflow within SAME chapter -> preserve live visible paragraph!
     useLayoutEffect(() => {
-        const layoutKey = `${contentKey}::${mode}::${writingDirection}::${seekNonce ?? 0}`;
-        if (lastAppliedLayoutKeyRef.current === layoutKey) return;
-        const prevContentPart = lastAppliedLayoutKeyRef.current.split('::')[0];
-        const chapterOrContentChanged = prevContentPart !== contentKey;
-        lastAppliedLayoutKeyRef.current = layoutKey;
+        const nextNonce = seekNonce ?? 0;
+        const layoutSignature = `${mode}::${writingDirection}::${layoutKey}`;
+        const prev = lastAppliedStateRef.current;
 
-        // Immediately sync layout before paint when contentKey/seekNonce changes
+        if (
+            prev &&
+            prev.contentKey === contentKey &&
+            prev.layoutSignature === layoutSignature &&
+            prev.seekNonce === nextNonce
+        ) {
+            return;
+        }
+
+        const isInitialMount = prev === null;
+        const chapterChanged = !isInitialMount && prev.contentKey !== contentKey;
+        const explicitSeekChanged = !isInitialMount && prev.seekNonce !== nextNonce;
+        const layoutOnlyChanged =
+            !isInitialMount && !chapterChanged && !explicitSeekChanged && prev.layoutSignature !== layoutSignature;
+
+        lastAppliedStateRef.current = {
+            contentKey,
+            layoutSignature,
+            seekNonce: nextNonce,
+        };
+
+        const preserved = layoutOnlyChanged ? { ...lastVisibleAnchorRef.current } : null;
+
         const raf = requestAnimationFrame(() => {
+            if (layoutOnlyChanged && preserved) {
+                measureAndSync(preserved.fraction, preserved.blockIndex, {
+                    instant: true,
+                    resetToStart: false,
+                    targetBlockOffsetRatio: preserved.blockOffsetRatio,
+                });
+                return;
+            }
+
             measureAndSync(
-                seekFraction !== undefined ? seekFraction : chapterOrContentChanged ? 0 : undefined,
+                seekFraction !== undefined ? seekFraction : chapterChanged ? 0 : undefined,
                 seekBlockIndex,
                 {
-                    instant: chapterOrContentChanged,
-                    resetToStart: chapterOrContentChanged,
+                    instant: isInitialMount || chapterChanged || explicitSeekChanged,
+                    resetToStart: chapterChanged,
                     targetAnchor: seekAnchor,
+                    targetBlockOffsetRatio: seekBlockOffsetRatio,
                 },
             );
         });
         return () => cancelAnimationFrame(raf);
     }, [
         contentKey,
+        layoutKey,
         mode,
         writingDirection,
         seekNonce,
         seekFraction,
         seekBlockIndex,
+        seekBlockOffsetRatio,
         seekAnchor,
         measureAndSync,
     ]);
 
-    // ResizeObserver ONLY re-measures when viewport dimensions genuinely change (>= 2px)
+    // ResizeObserver re-measures when viewport dimensions genuinely change (>= 2px), preserving live paragraph
     useEffect(() => {
         const vp = viewportRef.current;
         if (!vp) return;
@@ -382,11 +530,11 @@ export const PaginatedViewport = forwardRef<
             ) {
                 return;
             }
-            const frac =
-                totalPagesRef.current <= 1
-                    ? 0
-                    : currentPageRef.current / Math.max(1, totalPagesRef.current - 1);
-            measureAndSync(frac, undefined, { instant: true });
+            const preserved = { ...lastVisibleAnchorRef.current };
+            measureAndSync(preserved.fraction, preserved.blockIndex, {
+                instant: true,
+                targetBlockOffsetRatio: preserved.blockOffsetRatio,
+            });
         });
         ro.observe(vp);
         return () => ro.disconnect();
@@ -397,16 +545,16 @@ export const PaginatedViewport = forwardRef<
             const clamped = Math.max(0, Math.min(totalPagesRef.current - 1, target));
             currentPageRef.current = clamped;
             applyTransformDirect(clamped, 0, animate);
-            setMetrics(prev => ({ ...prev, page: clamped }));
-            const fraction =
-                totalPagesRef.current <= 1 ? 0 : clamped / (totalPagesRef.current - 1);
-            callbacksRef.current.onPageInfoChange?.({
+            const win = getPageWindow(clamped);
+            setMetrics(prev => ({
+                ...prev,
                 page: clamped,
-                totalPages: totalPagesRef.current,
-                fraction,
-            });
+                translateX: win.translateX,
+                clipLeftPx: win.clipLeftPx,
+            }));
+            emitCurrentPageInfo(clamped, totalPagesRef.current);
         },
-        [applyTransformDirect],
+        [applyTransformDirect, getPageWindow, emitCurrentPageInfo],
     );
 
     const prevPage = useCallback(
@@ -473,8 +621,8 @@ export const PaginatedViewport = forwardRef<
         }
     };
 
-    const stride = metrics.width + metrics.gap;
-    const baseTranslateX = isVerticalRtl ? metrics.page * stride : -(metrics.page * stride);
+    // In vertical-rl, turning forward moves pages left-to-right (opposite of horizontal-tb).
+    const pulseVisualDir = turnPulse ? (isVerticalRtl ? -turnPulse.dir : turnPulse.dir) : 0;
 
     return (
         <div
@@ -577,27 +725,37 @@ export const PaginatedViewport = forwardRef<
             style={animation === 'simulation' ? { perspective: '1400px' } : undefined}
         >
             <div
-                ref={columnsRef}
+                ref={clipStageRef}
+                className="relative w-full h-full overflow-hidden"
                 style={
-                    isVerticalRtl
-                        ? {
-                              position: 'absolute',
-                              top: 0,
-                              right: 0,
-                              writingMode: 'vertical-rl',
-                              textOrientation: 'mixed',
-                              transform: `translate3d(${baseTranslateX}px, 0, 0)`,
-                              willChange: 'transform',
-                              boxSizing: 'border-box',
-                          }
-                        : {
-                              transform: `translate3d(${baseTranslateX}px, 0, 0)`,
-                              willChange: 'transform',
-                              boxSizing: 'border-box',
-                          }
+                    isVerticalRtl && metrics.clipLeftPx > 0
+                        ? { clipPath: `inset(0 0 0 ${metrics.clipLeftPx}px)` }
+                        : undefined
                 }
             >
-                {children}
+                <div
+                    ref={columnsRef}
+                    style={
+                        isVerticalRtl
+                            ? {
+                                  position: 'absolute',
+                                  top: 0,
+                                  right: 0,
+                                  writingMode: 'vertical-rl',
+                                  textOrientation: 'mixed',
+                                  transform: `translate3d(${metrics.translateX}px, 0, 0)`,
+                                  willChange: 'transform',
+                                  boxSizing: 'border-box',
+                              }
+                            : {
+                                  transform: `translate3d(${metrics.translateX}px, 0, 0)`,
+                                  willChange: 'transform',
+                                  boxSizing: 'border-box',
+                              }
+                    }
+                >
+                    {children}
+                </div>
             </div>
 
             {/* Direct-DOM 60fps Drag Shadow / Curl Overlay (zero React re-renders during drag) */}
@@ -632,11 +790,11 @@ export const PaginatedViewport = forwardRef<
                     className="pointer-events-none absolute inset-0 z-20"
                     style={{
                         background:
-                            turnPulse.dir > 0
+                            pulseVisualDir > 0
                                 ? 'linear-gradient(90deg, transparent 76%, rgba(0,0,0,0.26) 95%, rgba(0,0,0,0.38))'
                                 : 'linear-gradient(270deg, transparent 76%, rgba(0,0,0,0.26) 95%, rgba(0,0,0,0.38))',
                         animation:
-                            turnPulse.dir > 0
+                            pulseVisualDir > 0
                                 ? 'or-cover-turn-next 240ms cubic-bezier(0.16, 1, 0.3, 1) forwards'
                                 : 'or-cover-turn-prev 240ms cubic-bezier(0.16, 1, 0.3, 1) forwards',
                     }}
@@ -653,7 +811,7 @@ export const PaginatedViewport = forwardRef<
                         background:
                             'linear-gradient(90deg, rgba(0,0,0,0.2) 0%, rgba(255,255,255,0.58) 34%, rgba(210,198,176,0.4) 58%, rgba(0,0,0,0.24) 80%, transparent 100%)',
                         animation:
-                            turnPulse.dir > 0
+                            pulseVisualDir > 0
                                 ? 'or-sim-curl-next 280ms cubic-bezier(0.22, 1, 0.36, 1) forwards'
                                 : 'or-sim-curl-prev 280ms cubic-bezier(0.22, 1, 0.36, 1) forwards',
                     }}

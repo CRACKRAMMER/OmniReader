@@ -3,6 +3,7 @@ import {
     useCallback,
     useEffect,
     useImperativeHandle,
+    useLayoutEffect,
     useMemo,
     useRef,
     useState,
@@ -38,8 +39,20 @@ import {
     resolveFlickSwipe,
     resolveHorizontalSwipe,
     resolveTapAction,
+    resolveVerticalBoundaryOverscroll,
 } from '../../utils/readerGestures.ts';
+import {
+    capturePaginatedAnchorAtWindow,
+    captureScrollBlockAnchor,
+    findVerticalPageIndex,
+    measureVerticalRtlPageStops,
+    resolvePaginatedElementDistance,
+    scrollWindowToBlock,
+    type ReadingAnchor,
+    type VerticalPageStop,
+} from '../../utils/readingAnchor.ts';
 import { resolveReaderPalette } from '../../utils/readerThemes.ts';
+import { decorateVerticalNumbersInHtml } from '../../utils/verticalTypography.ts';
 import type { ReaderPageMetrics, RendererHandle } from './TxtRenderer.tsx';
 
 function escapeHtmlText(text: string): string {
@@ -143,9 +156,19 @@ html, body {
   color: var(--or-text) !important;
   -webkit-font-smoothing: antialiased;
   -webkit-touch-callout: none;
+  overflow-anchor: none;
   writing-mode: ${isVerticalRtl ? 'vertical-rl' : 'horizontal-tb'};
   ${isVerticalRtl ? 'text-orientation: mixed;' : ''}
   ${rootScrollRule}
+}
+.or-v-tcy {
+  -webkit-text-combine: horizontal;
+  text-combine-upright: all;
+  font-variant-numeric: lining-nums tabular-nums;
+}
+.or-v-upright {
+  text-orientation: upright;
+  font-variant-numeric: lining-nums tabular-nums;
 }
 #or-epub-stage {
   background-color: transparent !important;
@@ -259,6 +282,17 @@ html, body {
   padding: 0.85em 1em;
   overflow: auto;
   font-size: 0.88em;
+  margin-block: 1em;
+  margin-inline: 0;
+  ${isVerticalRtl ? 'writing-mode: horizontal-tb; text-orientation: initial; max-width: 82vw; max-height: 75vh;' : ''}
+}
+.or-epub-body table {
+  border-collapse: collapse;
+  margin-block: 1em;
+  margin-inline: 0;
+}
+.or-epub-body th, .or-epub-body td {
+  text-align: start;
 }
 mark.or-hl {
   color: inherit !important;
@@ -353,12 +387,14 @@ export const EpubRenderer = forwardRef<
         nonce: number;
         fraction?: number;
         blockIndex?: number;
+        blockOffsetRatio?: number;
         anchor?: string;
         targetChapter?: number;
     }>({
         nonce: navigationCommand?.nonce ?? 0,
         fraction: currentLocator?.blockProgress,
         blockIndex: currentLocator?.blockIndex,
+        blockOffsetRatio: 0,
         targetChapter: initCh,
     });
     const [assetBundle, setAssetBundle] = useState<{
@@ -378,6 +414,14 @@ export const EpubRenderer = forwardRef<
     const lastNavNonce = useRef<number>(-1);
     const localSeekNonceRef = useRef<number>(1000);
     const lastAppliedSeekKeyRef = useRef<string>('');
+    const programmaticSeekUntilRef = useRef<number>(0);
+    const liveAnchorRef = useRef<ReadingAnchor>({
+        chapterIndex: initCh,
+        blockIndex: currentLocator?.blockIndex ?? 0,
+        blockOffsetRatio: 0,
+        chapterFraction: currentLocator?.blockProgress ?? 0,
+    });
+    const verticalStopsRef = useRef<VerticalPageStop[]>([{ start: 0, width: 800 }]);
     const lastIframeSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
     const loadedWindowRef = useRef<{ start: number; end: number }>({
         start: initCh,
@@ -488,15 +532,45 @@ export const EpubRenderer = forwardRef<
 
     // Indices rendered into the initial srcDoc:
     // - Paginated / non-infinite: ONLY the active chapter (safeIndex)
-    // - Infinite scroll: streamSeed.anchor (+ next chapter if available); further chapters mount dynamically in-place!
+    // - Infinite scroll: streamSeed.anchor (+ next chapter if available); NEVER depend on safeIndex so passive scroll never reloads iframe!
+    const streamAnchor = useInfiniteStream ? streamSeed.anchor : safeIndex;
     const seedIndices = useMemo(() => {
-        if (!useInfiniteStream) return [safeIndex];
-        const s = Math.max(0, Math.min(streamSeed.anchor, chapters.length - 1));
+        if (!useInfiniteStream) return [streamAnchor];
+        const s = Math.max(0, Math.min(streamAnchor, chapters.length - 1));
         const e = Math.min(Math.max(0, chapters.length - 1), s + 1);
         return s === e ? [s] : [s, e];
-    }, [useInfiniteStream, streamSeed.anchor, safeIndex, chapters.length]);
+    }, [useInfiniteStream, streamAnchor, chapters.length]);
 
     const expectedAssetKey = `${bookId}:${useInfiniteStream ? `inf:${streamSeed.anchor}:${streamSeed.nonce}` : `ch:${safeIndex}`}`;
+
+    // Preserve exact reading position whenever switching scroll <-> paginated <-> infinite <-> vertical-rl
+    const prevModeSigRef = useRef(`${isPaginated}:${useInfiniteStream}:${isVerticalRtl}`);
+    useLayoutEffect(() => {
+        const nextSig = `${isPaginated}:${useInfiniteStream}:${isVerticalRtl}`;
+        if (prevModeSigRef.current === nextSig) return;
+        prevModeSigRef.current = nextSig;
+
+        const anchor = liveAnchorRef.current;
+        const targetCh = Math.min(Math.max(0, anchor.chapterIndex), Math.max(0, chapters.length - 1));
+        const nextNonce = ++localSeekNonceRef.current;
+        programmaticSeekUntilRef.current = Date.now() + 320;
+        pageRef.current = 0;
+
+        if (targetCh !== safeIndexRef.current) {
+            safeIndexRef.current = targetCh;
+            setChapterIndex(targetCh);
+        }
+        if (useInfiniteStream) {
+            setStreamSeed({ anchor: targetCh, nonce: nextNonce });
+        }
+        setSeekState({
+            nonce: nextNonce,
+            targetChapter: targetCh,
+            blockIndex: anchor.blockIndex,
+            blockOffsetRatio: anchor.blockOffsetRatio,
+            fraction: anchor.chapterFraction,
+        });
+    }, [isPaginated, useInfiniteStream, isVerticalRtl, chapters.length]);
 
     // Revoke dynamically created infinite-scroll blob URLs whenever srcDoc reloads or unmounts
     useEffect(() => {
@@ -525,11 +599,26 @@ export const EpubRenderer = forwardRef<
         const fraction = navigationCommand.locator.blockProgress;
         const rawSnippet = navigationCommand.locator.snippet;
         const anchor = rawSnippet?.startsWith('#') ? rawSnippet.slice(1) : undefined;
+        programmaticSeekUntilRef.current = Date.now() + 320;
+        liveAnchorRef.current = {
+            chapterIndex: targetCh,
+            blockIndex: blockIndex ?? 0,
+            blockOffsetRatio: 0,
+            chapterFraction: fraction ?? 0,
+            anchor,
+        };
         queueMicrotask(() => {
             pageRef.current = 0;
             setChapterIndex(targetCh);
             setStreamSeed({ anchor: targetCh, nonce });
-            setSeekState({ nonce, blockIndex, fraction, anchor, targetChapter: targetCh });
+            setSeekState({
+                nonce,
+                blockIndex,
+                blockOffsetRatio: 0,
+                fraction,
+                anchor,
+                targetChapter: targetCh,
+            });
         });
     }, [navigationCommand, chapters.length]);
 
@@ -572,7 +661,7 @@ export const EpubRenderer = forwardRef<
     );
 
     const srcDoc = useMemo(() => {
-        if (!chapter || activeUrls === null) return '';
+        if (seedIndices.length === 0 || activeUrls === null) return '';
         const cssChunks: string[] = [];
         const articleChunks: string[] = [];
         for (let pos = 0; pos < seedIndices.length; pos++) {
@@ -587,10 +676,13 @@ export const EpubRenderer = forwardRef<
                     )}</style>`,
                 );
             }
-            const resolvedHtml = convertHtmlTextNodes(
+            const scriptConvertedHtml = convertHtmlTextNodes(
                 replaceAssetTokens(ch.html, activeUrls),
                 convertScript,
             );
+            const resolvedHtml = isVerticalRtl
+                ? decorateVerticalNumbersInHtml(scriptConvertedHtml)
+                : scriptConvertedHtml;
             const showDividerTitle = pos > 0 && !htmlStartsWithTitle(resolvedHtml, convertScript(ch.title));
             const divider =
                 pos > 0
@@ -620,18 +712,30 @@ ${cssChunks.join('\n')}
 </body>
 </html>`;
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [expectedAssetKey, activeUrls, seedIndices, chapters, textScript, scriptRevision]);
+    }, [expectedAssetKey, activeUrls, seedIndices, chapters, textScript, scriptRevision, isVerticalRtl]);
 
     const goToChapter = useCallback(
         (targetIdx: number, edgeFraction = 0) => {
             const clamped = Math.min(Math.max(0, targetIdx), Math.max(0, chapters.length - 1));
             boundaryCooldownRef.current = Date.now() + 550;
+            programmaticSeekUntilRef.current = Date.now() + 320;
             pageRef.current = 0;
             const nextChapter = chapters[clamped];
+            liveAnchorRef.current = {
+                chapterIndex: clamped,
+                blockIndex: 0,
+                blockOffsetRatio: 0,
+                chapterFraction: edgeFraction,
+            };
             const nextNonce = ++localSeekNonceRef.current;
             setChapterIndex(clamped);
             setStreamSeed({ anchor: clamped, nonce: nextNonce });
-            setSeekState({ nonce: nextNonce, fraction: edgeFraction, targetChapter: clamped });
+            setSeekState({
+                nonce: nextNonce,
+                fraction: edgeFraction,
+                blockOffsetRatio: 0,
+                targetChapter: clamped,
+            });
             latestCallbacksRef.current.onProgressChange({
                 chapterIndex: clamped,
                 blockIndex: 0,
@@ -645,15 +749,24 @@ ${cssChunks.join('\n')}
     );
 
     const measureAndApplyPagination = useCallback(
-        (target?: { page?: number; fraction?: number; blockIndex?: number; anchor?: string }) => {
+        (target?: {
+            page?: number;
+            fraction?: number;
+            blockIndex?: number;
+            blockOffsetRatio?: number;
+            anchor?: string;
+            preserveLiveAnchor?: boolean;
+        }) => {
             const iframe = iframeRef.current;
             const doc = iframe?.contentDocument;
             if (!iframe || !doc) return;
+            const stageEl = doc.getElementById('or-epub-stage');
             const colsEl = doc.getElementById('or-epub-columns');
             const bodyEl = doc.querySelector<HTMLElement>('[data-epub-chapter]');
             if (!colsEl || !bodyEl) return;
 
             if (!isPaginated) {
+                if (stageEl) stageEl.style.clipPath = '';
                 colsEl.style.width = '';
                 colsEl.style.minWidth = '';
                 colsEl.style.height = '';
@@ -665,8 +778,20 @@ ${cssChunks.join('\n')}
                 return;
             }
 
+            const effectiveTarget =
+                target?.preserveLiveAnchor || target === undefined
+                    ? {
+                          blockIndex: liveAnchorRef.current.blockIndex,
+                          blockOffsetRatio: liveAnchorRef.current.blockOffsetRatio,
+                          fraction: liveAnchorRef.current.chapterFraction,
+                      }
+                    : target;
+
             const width = Math.max(240, iframe.clientWidth);
             const height = Math.max(240, iframe.clientHeight);
+            const hasBlockTarget =
+                effectiveTarget.blockIndex !== undefined &&
+                (effectiveTarget.blockIndex > 0 || (effectiveTarget.blockOffsetRatio ?? 0) > 0.01);
 
             if (isVerticalRtl) {
                 colsEl.style.width = 'max-content';
@@ -677,53 +802,69 @@ ${cssChunks.join('\n')}
                 colsEl.style.columnFill = '';
                 colsEl.style.padding = '';
 
-                const stride = width;
-                const rawScrollWidth = Math.max(width, colsEl.scrollWidth);
-                const totalPages = Math.max(1, Math.ceil(rawScrollWidth / stride));
+                const stops = measureVerticalRtlPageStops(colsEl, width);
+                verticalStopsRef.current = stops;
+                const totalPages = stops.length;
 
                 let nextPage = Math.min(pageRef.current, totalPages - 1);
-                if (target?.page !== undefined) {
-                    nextPage = Math.min(Math.max(0, target.page), totalPages - 1);
-                } else if (target?.anchor) {
-                    const anchorEl = doc.getElementById(target.anchor);
+                if (effectiveTarget.page !== undefined) {
+                    nextPage = Math.min(Math.max(0, effectiveTarget.page), totalPages - 1);
+                } else if (effectiveTarget.anchor) {
+                    const anchorEl = doc.getElementById(effectiveTarget.anchor);
                     if (anchorEl) {
-                        const colRect = colsEl.getBoundingClientRect();
-                        const anchorRect = anchorEl.getBoundingClientRect();
-                        const distFromRight = Math.max(0, colRect.right - anchorRect.right);
-                        nextPage = Math.min(
-                            totalPages - 1,
-                            Math.max(0, Math.floor(distFromRight / stride)),
+                        const distFromRight = resolvePaginatedElementDistance(
+                            colsEl,
+                            anchorEl,
+                            true,
+                            0,
                         );
+                        nextPage = findVerticalPageIndex(stops, distFromRight);
                     }
-                } else if (target?.blockIndex !== undefined && target.blockIndex > 0) {
+                } else if (hasBlockTarget) {
                     const blockEl = bodyEl.querySelector<HTMLElement>(
-                        `[data-block-index="${target.blockIndex}"]`,
+                        `[data-block-index="${effectiveTarget.blockIndex}"]`,
                     );
                     if (blockEl) {
-                        const colRect = colsEl.getBoundingClientRect();
-                        const blockRect = blockEl.getBoundingClientRect();
-                        const distFromRight = Math.max(0, colRect.right - blockRect.right);
-                        nextPage = Math.min(
-                            totalPages - 1,
-                            Math.max(0, Math.floor(distFromRight / stride)),
+                        const distFromRight = resolvePaginatedElementDistance(
+                            colsEl,
+                            blockEl,
+                            true,
+                            effectiveTarget.blockOffsetRatio ?? 0,
                         );
+                        nextPage = findVerticalPageIndex(stops, distFromRight);
                     }
-                } else if (target?.fraction !== undefined) {
+                } else if (effectiveTarget.fraction !== undefined) {
                     nextPage = Math.min(
                         totalPages - 1,
-                        Math.max(0, Math.round(target.fraction * Math.max(0, totalPages - 1))),
+                        Math.max(
+                            0,
+                            Math.round(effectiveTarget.fraction * Math.max(0, totalPages - 1)),
+                        ),
                     );
                 }
 
-                colsEl.style.transform = `translate3d(${nextPage * stride}px, 0, 0)`;
-                strideRef.current = stride;
+                const activeStop = stops[nextPage] ?? { start: nextPage * width, width };
+                const clipLeftPx = Math.max(0, width - activeStop.width);
+                colsEl.style.transform = `translate3d(${activeStop.start}px, 0, 0)`;
+                if (stageEl) {
+                    stageEl.style.clipPath = clipLeftPx > 0 ? `inset(0 0 0 ${clipLeftPx}px)` : '';
+                }
+                strideRef.current = width;
                 pageRef.current = nextPage;
                 totalPagesRef.current = totalPages;
                 const frac = totalPages <= 1 ? 0 : nextPage / Math.max(1, totalPages - 1);
+                liveAnchorRef.current = capturePaginatedAnchorAtWindow(
+                    colsEl,
+                    activeStop.start,
+                    activeStop.width,
+                    safeIndexRef.current,
+                    true,
+                    frac,
+                );
                 latestCallbacksRef.current.onPageMetricsChange?.({
                     page: nextPage,
                     totalPages,
-                    chapterIndex: safeIndex,
+                    chapterIndex: safeIndexRef.current,
                     totalChapters,
                     chapterProgress: frac,
                     isPaginated: true,
@@ -731,6 +872,7 @@ ${cssChunks.join('\n')}
                 return;
             }
 
+            if (stageEl) stageEl.style.clipPath = '';
             const columns = preferences.paginationMode === 'paginated-double' && width >= 900 ? 2 : 1;
             const gap = columns === 2 ? 48 : 32;
             const colWidth = columns === 2 ? Math.max(120, Math.floor((width - gap) / 2)) : width;
@@ -752,30 +894,31 @@ ${cssChunks.join('\n')}
             const totalPages = Math.max(1, Math.ceil(totalColumns / columns));
 
             let nextPage = Math.min(pageRef.current, totalPages - 1);
-            if (target?.page !== undefined) {
-                nextPage = Math.min(Math.max(0, target.page), totalPages - 1);
-            } else if (target?.anchor) {
-                const anchorEl = doc.getElementById(target.anchor);
+            if (effectiveTarget.page !== undefined) {
+                nextPage = Math.min(Math.max(0, effectiveTarget.page), totalPages - 1);
+            } else if (effectiveTarget.anchor) {
+                const anchorEl = doc.getElementById(effectiveTarget.anchor);
                 if (anchorEl) {
-                    const colRect = colsEl.getBoundingClientRect();
-                    const anchorRect = anchorEl.getBoundingClientRect();
-                    const relX = anchorRect.left - colRect.left;
-                    nextPage = Math.min(totalPages - 1, Math.max(0, Math.floor(relX / stride)));
+                    const relX = resolvePaginatedElementDistance(colsEl, anchorEl, false, 0);
+                    nextPage = Math.min(totalPages - 1, Math.max(0, Math.floor((relX + 2) / stride)));
                 }
-            } else if (target?.blockIndex !== undefined && target.blockIndex > 0) {
+            } else if (hasBlockTarget) {
                 const blockEl = bodyEl.querySelector<HTMLElement>(
-                    `[data-block-index="${target.blockIndex}"]`,
+                    `[data-block-index="${effectiveTarget.blockIndex}"]`,
                 );
                 if (blockEl) {
-                    const colRect = colsEl.getBoundingClientRect();
-                    const blockRect = blockEl.getBoundingClientRect();
-                    const relX = blockRect.left - colRect.left;
-                    nextPage = Math.min(totalPages - 1, Math.max(0, Math.floor(relX / stride)));
+                    const relX = resolvePaginatedElementDistance(
+                        colsEl,
+                        blockEl,
+                        false,
+                        effectiveTarget.blockOffsetRatio ?? 0,
+                    );
+                    nextPage = Math.min(totalPages - 1, Math.max(0, Math.floor((relX + 2) / stride)));
                 }
-            } else if (target?.fraction !== undefined) {
+            } else if (effectiveTarget.fraction !== undefined) {
                 nextPage = Math.min(
                     totalPages - 1,
-                    Math.max(0, Math.round(target.fraction * Math.max(0, totalPages - 1))),
+                    Math.max(0, Math.round(effectiveTarget.fraction * Math.max(0, totalPages - 1))),
                 );
             }
 
@@ -784,16 +927,24 @@ ${cssChunks.join('\n')}
             pageRef.current = nextPage;
             totalPagesRef.current = totalPages;
             const frac = totalPages <= 1 ? 0 : nextPage / Math.max(1, totalPages - 1);
+            liveAnchorRef.current = capturePaginatedAnchorAtWindow(
+                colsEl,
+                nextPage * stride,
+                width,
+                safeIndexRef.current,
+                false,
+                frac,
+            );
             latestCallbacksRef.current.onPageMetricsChange?.({
                 page: nextPage,
                 totalPages,
-                chapterIndex: safeIndex,
+                chapterIndex: safeIndexRef.current,
                 totalChapters,
                 chapterProgress: frac,
                 isPaginated: true,
             });
         },
-        [isPaginated, isVerticalRtl, preferences.paginationMode, safeIndex, totalChapters],
+        [isPaginated, isVerticalRtl, preferences.paginationMode, totalChapters],
     );
 
     const updateDragVisualDirect = useCallback((dx: number, width: number) => {
@@ -896,7 +1047,7 @@ ${cssChunks.join('\n')}
                 totalPagesRef.current <= 1 ? 0 : targetPage / Math.max(1, totalPagesRef.current - 1);
             latestCallbacksRef.current.onProgressChange({
                 chapterIndex: safeIndex,
-                blockIndex: 0,
+                blockIndex: liveAnchorRef.current.blockIndex,
                 charOffset: 0,
                 blockProgress: frac,
                 percentage: (safeIndex + frac) / totalChapters,
@@ -1003,16 +1154,20 @@ ${cssChunks.join('\n')}
         const seekKey = `${iframeReadyNonce}:${seekState.nonce}:${seekState.targetChapter ?? 0}:${isPaginated}:${useInfiniteStream}:${isVerticalRtl}`;
         if (lastAppliedSeekKeyRef.current === seekKey) return;
         lastAppliedSeekKeyRef.current = seekKey;
+        programmaticSeekUntilRef.current = Date.now() + 300;
 
         const raf = requestAnimationFrame(() => {
             if (isPaginated) {
                 measureAndApplyPagination({
                     blockIndex: seekState.blockIndex,
+                    blockOffsetRatio: seekState.blockOffsetRatio,
                     fraction: seekState.fraction ?? 0,
                     anchor: seekState.anchor,
                 });
                 return;
             }
+
+            measureAndApplyPagination();
 
             const targetCh = seekState.targetChapter ?? 0;
             const bodyEl =
@@ -1020,42 +1175,55 @@ ${cssChunks.join('\n')}
                 doc.querySelector<HTMLElement>('[data-epub-chapter]');
             if (!bodyEl) return;
 
+            const frac =
+                seekState.fraction !== undefined && seekState.fraction > 0 ? seekState.fraction : 0;
+
             if (seekState.anchor) {
                 const target = doc.getElementById(seekState.anchor);
                 if (target) {
-                    target.scrollIntoView({
-                        block: 'start',
-                        inline: isVerticalRtl ? 'start' : 'nearest',
-                        behavior: 'auto',
+                    scrollWindowToBlock(win, doc, target, isVerticalRtl, 0);
+                    latestCallbacksRef.current.onPageMetricsChange?.({
+                        page: 0,
+                        totalPages: 1,
+                        chapterIndex: targetCh,
+                        totalChapters,
+                        chapterProgress: frac,
+                        isPaginated: false,
                     });
                     return;
                 }
             }
-            if (seekState.blockIndex !== undefined && seekState.blockIndex > 0) {
+
+            const hasBlockTarget =
+                seekState.blockIndex !== undefined &&
+                (seekState.blockIndex > 0 || (seekState.blockOffsetRatio ?? 0) > 0.01);
+            if (hasBlockTarget) {
                 const block = bodyEl.querySelector<HTMLElement>(
                     `[data-block-index="${seekState.blockIndex}"]`,
                 );
                 if (block) {
-                    block.scrollIntoView({
-                        block: 'start',
-                        inline: isVerticalRtl ? 'start' : 'nearest',
-                        behavior: 'auto',
+                    scrollWindowToBlock(
+                        win,
+                        doc,
+                        block,
+                        isVerticalRtl,
+                        seekState.blockOffsetRatio ?? 0,
+                    );
+                    latestCallbacksRef.current.onPageMetricsChange?.({
+                        page: 0,
+                        totalPages: 1,
+                        chapterIndex: targetCh,
+                        totalChapters,
+                        chapterProgress: frac,
+                        isPaginated: false,
                     });
                     return;
                 }
             }
             if (isVerticalRtl) {
                 const maxScroll = Math.max(0, doc.documentElement.scrollWidth - win.innerWidth);
-                const frac =
-                    seekState.fraction !== undefined && seekState.fraction > 0
-                        ? seekState.fraction
-                        : 0;
                 win.scrollTo(-Math.round(frac * maxScroll), 0);
-                return;
-            }
-            const frac =
-                seekState.fraction !== undefined && seekState.fraction > 0 ? seekState.fraction : 0;
-            if (useInfiniteStream) {
+            } else if (useInfiniteStream) {
                 win.scrollTo(
                     0,
                     Math.max(
@@ -1070,6 +1238,14 @@ ${cssChunks.join('\n')}
             } else {
                 win.scrollTo(0, 0);
             }
+            latestCallbacksRef.current.onPageMetricsChange?.({
+                page: 0,
+                totalPages: 1,
+                chapterIndex: targetCh,
+                totalChapters,
+                chapterProgress: frac,
+                isPaginated: false,
+            });
         });
         return () => cancelAnimationFrame(raf);
     }, [
@@ -1078,6 +1254,7 @@ ${cssChunks.join('\n')}
         useInfiniteStream,
         isVerticalRtl,
         seekState,
+        totalChapters,
         measureAndApplyPagination,
     ]);
 
@@ -1159,10 +1336,13 @@ ${cssChunks.join('\n')}
                 }
 
                 const convert = convertScriptRef.current;
-                const resolvedHtml = convertHtmlTextNodes(
+                const scriptConvertedHtml = convertHtmlTextNodes(
                     replaceAssetTokens(ch.html, urlMap),
                     convert,
                 );
+                const resolvedHtml = isVerticalRtlRef.current
+                    ? decorateVerticalNumbersInHtml(scriptConvertedHtml)
+                    : scriptConvertedHtml;
                 const art = doc.createElement('article');
                 art.className = 'or-reader-scope or-epub-body';
                 art.setAttribute('data-epub-chapter', String(nextIdx));
@@ -1194,15 +1374,23 @@ ${cssChunks.join('\n')}
 
                     const updatedEnd = nextIdx;
                     let updatedStart = currentWin.start;
-                    if (updatedEnd - updatedStart >= MAX_INFINITE_EPUB_WINDOW) {
+                    if (
+                        updatedEnd - updatedStart >= MAX_INFINITE_EPUB_WINDOW &&
+                        updatedStart < safeIndexRef.current
+                    ) {
                         const oldIdx = updatedStart;
+                        const anchorIdx = Math.max(oldIdx + 1, safeIndexRef.current);
+                        const anchorArt = doc.querySelector<HTMLElement>(
+                            `[data-epub-chapter="${anchorIdx}"]`,
+                        );
+                        const beforeTop = anchorArt?.getBoundingClientRect().top ?? null;
+
                         const oldArt = doc.querySelector<HTMLElement>(
                             `[data-epub-chapter="${oldIdx}"]`,
                         );
                         const nextDiv = doc.querySelector<HTMLElement>(
                             `[data-epub-divider="${oldIdx + 1}"]`,
                         );
-                        const prevHeight = doc.documentElement.scrollHeight;
                         oldArt?.remove();
                         nextDiv?.remove();
                         doc.querySelector(`style[data-epub-chapter-css="${oldIdx}"]`)?.remove();
@@ -1211,17 +1399,23 @@ ${cssChunks.join('\n')}
                             for (const u of evictedUrls) URL.revokeObjectURL(u);
                             dynamicBlobUrlsRef.current.delete(oldIdx);
                         }
-                        const removedPx = Math.max(0, prevHeight - doc.documentElement.scrollHeight);
-                        if (removedPx > 0) {
-                            win.scrollTo(0, Math.max(0, win.scrollY - removedPx));
+                        if (anchorArt && beforeTop !== null) {
+                            const delta = anchorArt.getBoundingClientRect().top - beforeTop;
+                            if (Math.abs(delta) > 0.5) {
+                                win.scrollBy(0, delta);
+                            }
                         }
                         updatedStart = oldIdx + 1;
                     }
                     loadedWindowRef.current = { start: updatedStart, end: updatedEnd };
                 } else {
-                    const prevHeight = doc.documentElement.scrollHeight;
                     const firstExisting = colsEl.firstChild;
                     const existingFirstIdx = currentWin.start;
+                    const anchorArt = doc.querySelector<HTMLElement>(
+                        `[data-epub-chapter="${existingFirstIdx}"]`,
+                    );
+                    const beforeTop = anchorArt?.getBoundingClientRect().top ?? null;
+
                     const sepDiv = doc.createElement('div');
                     sepDiv.className = 'or-epub-chapter-divider';
                     sepDiv.setAttribute('data-epub-divider', String(existingFirstIdx));
@@ -1237,14 +1431,19 @@ ${cssChunks.join('\n')}
                     colsEl.insertBefore(art, sepDiv);
                     applyHighlightsInContainer(art, nextIdx, latestAnnotationsRef.current);
 
-                    const addedPx = Math.max(0, doc.documentElement.scrollHeight - prevHeight);
-                    if (addedPx > 0) {
-                        win.scrollTo(0, win.scrollY + addedPx);
+                    if (anchorArt && beforeTop !== null) {
+                        const delta = anchorArt.getBoundingClientRect().top - beforeTop;
+                        if (Math.abs(delta) > 0.5) {
+                            win.scrollBy(0, delta);
+                        }
                     }
 
                     const updatedStart = nextIdx;
                     let updatedEnd = currentWin.end;
-                    if (updatedEnd - updatedStart >= MAX_INFINITE_EPUB_WINDOW) {
+                    if (
+                        updatedEnd - updatedStart >= MAX_INFINITE_EPUB_WINDOW &&
+                        updatedEnd > safeIndexRef.current
+                    ) {
                         const oldIdx = updatedEnd;
                         doc.querySelector(`[data-epub-chapter="${oldIdx}"]`)?.remove();
                         doc.querySelector(`[data-epub-divider="${oldIdx}"]`)?.remove();
@@ -1269,7 +1468,7 @@ ${cssChunks.join('\n')}
         const iframe = iframeRef.current;
         const doc = iframe?.contentDocument;
         const win = iframe?.contentWindow;
-        if (!iframe || !doc || !win || !chapter) return;
+        if (!iframe || !doc || !win || chapters.length === 0) return;
 
         // Wire lazy asset elements (<img>, <svg image>) to resolved Blob URLs
         const urlMap = activeUrls ?? {};
@@ -1297,7 +1496,7 @@ ${cssChunks.join('\n')}
             if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
             const articles = Array.from(doc.querySelectorAll<HTMLElement>('[data-epub-chapter]'));
             for (const art of articles) {
-                const chIdx = Number(art.getAttribute('data-epub-chapter') ?? safeIndex);
+                const chIdx = Number(art.getAttribute('data-epub-chapter') ?? safeIndexRef.current);
                 const resolved = resolveDomSelection(
                     art,
                     sel,
@@ -1337,13 +1536,14 @@ ${cssChunks.join('\n')}
             'wheel',
             e => {
                 if (isPaginatedRef.current || useInfiniteStreamRef.current) return;
+                const curIdx = safeIndexRef.current;
                 if (isVerticalRtlRef.current && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
                     e.preventDefault();
                     const maxScroll = Math.max(0, doc.documentElement.scrollWidth - win.innerWidth);
                     const cur = Math.abs(win.scrollX);
                     if (Date.now() >= boundaryCooldownRef.current) {
                         const now = Date.now();
-                        if (e.deltaY > 0 && cur >= maxScroll - 4 && safeIndex < chapters.length - 1) {
+                        if (e.deltaY > 0 && cur >= maxScroll - 4 && curIdx < chapters.length - 1) {
                             wheelOverscrollAccum =
                                 wheelOverscrollDir === 1 && now - wheelOverscrollAt < 450
                                     ? wheelOverscrollAccum + e.deltaY
@@ -1352,10 +1552,10 @@ ${cssChunks.join('\n')}
                             wheelOverscrollAt = now;
                             if (wheelOverscrollAccum >= 180) {
                                 wheelOverscrollAccum = 0;
-                                goToChapterRef.current(safeIndex + 1, 0);
+                                goToChapterRef.current(curIdx + 1, 0);
                                 return;
                             }
-                        } else if (e.deltaY < 0 && cur <= 4 && safeIndex > 0) {
+                        } else if (e.deltaY < 0 && cur <= 4 && curIdx > 0) {
                             wheelOverscrollAccum =
                                 wheelOverscrollDir === -1 && now - wheelOverscrollAt < 450
                                     ? wheelOverscrollAccum + Math.abs(e.deltaY)
@@ -1364,7 +1564,7 @@ ${cssChunks.join('\n')}
                             wheelOverscrollAt = now;
                             if (wheelOverscrollAccum >= 180) {
                                 wheelOverscrollAccum = 0;
-                                goToChapterRef.current(safeIndex - 1, 0.99);
+                                goToChapterRef.current(curIdx - 1, 0.99);
                                 return;
                             }
                         }
@@ -1381,7 +1581,7 @@ ${cssChunks.join('\n')}
                     const atTop = win.scrollY <= 2;
                     const atBottom = win.scrollY >= maxScroll - 4;
                     const now = Date.now();
-                    if (e.deltaY > 0 && atBottom && safeIndex < chapters.length - 1) {
+                    if (e.deltaY > 0 && atBottom && curIdx < chapters.length - 1) {
                         wheelOverscrollAccum =
                             wheelOverscrollDir === 1 && now - wheelOverscrollAt < 450
                                 ? wheelOverscrollAccum + e.deltaY
@@ -1390,9 +1590,9 @@ ${cssChunks.join('\n')}
                         wheelOverscrollAt = now;
                         if (wheelOverscrollAccum >= 180) {
                             wheelOverscrollAccum = 0;
-                            goToChapterRef.current(safeIndex + 1, 0);
+                            goToChapterRef.current(curIdx + 1, 0);
                         }
-                    } else if (e.deltaY < 0 && atTop && safeIndex > 0) {
+                    } else if (e.deltaY < 0 && atTop && curIdx > 0) {
                         wheelOverscrollAccum =
                             wheelOverscrollDir === -1 && now - wheelOverscrollAt < 450
                                 ? wheelOverscrollAccum + Math.abs(e.deltaY)
@@ -1401,7 +1601,7 @@ ${cssChunks.join('\n')}
                         wheelOverscrollAt = now;
                         if (wheelOverscrollAccum >= 180) {
                             wheelOverscrollAccum = 0;
-                            goToChapterRef.current(safeIndex - 1, 0.99);
+                            goToChapterRef.current(curIdx - 1, 0.99);
                         }
                     } else {
                         wheelOverscrollDir = 0;
@@ -1441,13 +1641,25 @@ ${cssChunks.join('\n')}
             axis: 'h' | 'v' | null;
             atTop: boolean;
             atBottom: boolean;
+            atStart: boolean;
+            atEnd: boolean;
             samples: Array<{ x: number; t: number }>;
         } | null = null;
         let lpTimer: ReturnType<typeof setTimeout> | null = null;
 
+        const getCurrentPageBase = () => {
+            if (isVerticalRtlRef.current) {
+                const stops = verticalStopsRef.current;
+                const stop = stops[Math.min(Math.max(0, pageRef.current), stops.length - 1)];
+                return stop ? stop.start : pageRef.current * strideRef.current;
+            }
+            return -(pageRef.current * strideRef.current);
+        };
+
         const resetDragTransform = () => {
             updateDragVisualDirect(0, iframe.clientWidth);
             const colsEl = doc.getElementById('or-epub-columns');
+            const stageEl = doc.getElementById('or-epub-stage');
             if (!colsEl || !isPaginatedRef.current) return;
             const anim = pageAnimationRef.current;
             colsEl.style.transition =
@@ -1456,10 +1668,13 @@ ${cssChunks.join('\n')}
                     : anim === 'simulation'
                       ? 'transform 300ms cubic-bezier(0.22, 1, 0.36, 1)'
                       : 'transform 260ms cubic-bezier(0.22, 1, 0.36, 1)';
-            const base = isVerticalRtlRef.current
-                ? pageRef.current * strideRef.current
-                : -(pageRef.current * strideRef.current);
-            colsEl.style.transform = `translate3d(${base}px, 0, 0)`;
+            colsEl.style.transform = `translate3d(${getCurrentPageBase()}px, 0, 0)`;
+            if (stageEl && isVerticalRtlRef.current) {
+                const stops = verticalStopsRef.current;
+                const stop = stops[Math.min(Math.max(0, pageRef.current), stops.length - 1)];
+                const clipLeft = stop ? Math.max(0, iframe.clientWidth - stop.width) : 0;
+                stageEl.style.clipPath = clipLeft > 0 ? `inset(0 0 0 ${clipLeft}px)` : '';
+            }
         };
 
         doc.addEventListener('touchstart', e => {
@@ -1469,6 +1684,8 @@ ${cssChunks.join('\n')}
                 return;
             }
             const maxScrollY = Math.max(0, doc.documentElement.scrollHeight - win.innerHeight);
+            const maxScrollX = Math.max(0, doc.documentElement.scrollWidth - win.innerWidth);
+            const curScrollX = Math.abs(win.scrollX);
             const x = e.touches[0].clientX;
             const y = e.touches[0].clientY;
             touchGesture = {
@@ -1477,6 +1694,8 @@ ${cssChunks.join('\n')}
                 axis: null,
                 atTop: win.scrollY <= 6,
                 atBottom: win.scrollY >= maxScrollY - 6,
+                atStart: curScrollX <= 6,
+                atEnd: curScrollX >= maxScrollX - 6,
                 samples: [{ x, t: performance.now() }],
             };
 
@@ -1540,6 +1759,7 @@ ${cssChunks.join('\n')}
             }
             if (touchGesture.axis === 'h') {
                 const colsEl = doc.getElementById('or-epub-columns');
+                const stageEl = doc.getElementById('or-epub-stage');
                 if (colsEl) {
                     const wantsNext = isVerticalRtlRef.current ? dx > 0 : dx < 0;
                     const canTravel = wantsNext
@@ -1547,13 +1767,12 @@ ${cssChunks.join('\n')}
                           safeIndexRef.current < chapters.length - 1
                         : pageRef.current > 0 || safeIndexRef.current > 0;
                     const clamped = applyEdgeRubberBand(dx, iframe.clientWidth, canTravel);
-                    const base = isVerticalRtlRef.current
-                        ? pageRef.current * strideRef.current
-                        : -(pageRef.current * strideRef.current);
+                    const base = getCurrentPageBase();
                     const tilt =
                         pageAnimationRef.current === 'simulation'
                             ? Math.max(-8, Math.min(8, (clamped / Math.max(200, iframe.clientWidth)) * 14))
                             : 0;
+                    if (stageEl && isVerticalRtlRef.current) stageEl.style.clipPath = '';
                     colsEl.style.transition = 'none';
                     colsEl.style.transform = `translate3d(${base + clamped}px, 0, 0)${
                         tilt ? ` rotateY(${tilt}deg)` : ''
@@ -1617,7 +1836,21 @@ ${cssChunks.join('\n')}
             }
 
             if (useInfiniteStreamRef.current) return;
-            if (Date.now() < boundaryCooldownRef.current || isVerticalRtlRef.current) return;
+            if (Date.now() < boundaryCooldownRef.current) return;
+            if (isVerticalRtlRef.current) {
+                const overscroll = resolveVerticalBoundaryOverscroll(dx, dy, {
+                    atStart: g.atStart,
+                    atEnd: g.atEnd,
+                });
+                if (overscroll === 'next' && safeIndexRef.current < chapters.length - 1) {
+                    lastSwipeAtRef.current = Date.now();
+                    goToChapterRef.current(safeIndexRef.current + 1, 0);
+                } else if (overscroll === 'prev' && safeIndexRef.current > 0) {
+                    lastSwipeAtRef.current = Date.now();
+                    goToChapterRef.current(safeIndexRef.current - 1, 0.99);
+                }
+                return;
+            }
             const hSwipe = resolveHorizontalSwipe(dx, dy, { isVerticalRtl: false });
             if (hSwipe === 'next' && safeIndexRef.current < chapters.length - 1) {
                 lastSwipeAtRef.current = Date.now();
@@ -1757,15 +1990,15 @@ ${cssChunks.join('\n')}
                     const scrolledInside = Math.max(0, -activeArt.getBoundingClientRect().top);
                     const maxInside = Math.max(1, activeArt.offsetHeight - win.innerHeight);
                     const frac = Math.min(1, Math.max(0, scrolledInside / maxInside));
-                    let topBlock = 0;
-                    for (const block of activeArt.querySelectorAll<HTMLElement>(
-                        '[data-block-index]',
-                    )) {
-                        if (block.getBoundingClientRect().bottom >= 12) {
-                            topBlock = Number(block.getAttribute('data-block-index') ?? '0');
-                            break;
-                        }
-                    }
+                    const anchor = captureScrollBlockAnchor(
+                        { top: 0, left: 0, right: win.innerWidth, bottom: win.innerHeight },
+                        activeArt,
+                        chIdx,
+                        false,
+                        frac,
+                    );
+                    liveAnchorRef.current = anchor;
+
                     latestCallbacksRef.current.onPageMetricsChange?.({
                         page: 0,
                         totalPages: 1,
@@ -1776,7 +2009,7 @@ ${cssChunks.join('\n')}
                     });
                     latestCallbacksRef.current.onProgressChange({
                         chapterIndex: chIdx,
-                        blockIndex: topBlock,
+                        blockIndex: anchor.blockIndex,
                         charOffset: 0,
                         blockProgress: frac,
                         percentage: (chIdx + frac) / totalChapters,
@@ -1784,17 +2017,19 @@ ${cssChunks.join('\n')}
                     });
 
                     // Near bottom/top of infinite window -> mount next/prev chapter DOM in-place (ZERO flicker!)
-                    const maxScroll = Math.max(
-                        0,
-                        doc.documentElement.scrollHeight - win.innerHeight,
-                    );
-                    if (
-                        win.scrollY >= maxScroll - 420 &&
-                        loadedWindowRef.current.end < chapters.length - 1
-                    ) {
-                        void extendInfiniteStreamInPlace('next');
-                    } else if (win.scrollY <= 240 && loadedWindowRef.current.start > 0) {
-                        void extendInfiniteStreamInPlace('prev');
+                    if (Date.now() >= programmaticSeekUntilRef.current) {
+                        const maxScroll = Math.max(
+                            0,
+                            doc.documentElement.scrollHeight - win.innerHeight,
+                        );
+                        if (
+                            win.scrollY >= maxScroll - 420 &&
+                            loadedWindowRef.current.end < chapters.length - 1
+                        ) {
+                            void extendInfiniteStreamInPlace('next');
+                        } else if (win.scrollY <= 240 && loadedWindowRef.current.start > 0) {
+                            void extendInfiniteStreamInPlace('prev');
+                        }
                     }
                     return;
                 }
@@ -1802,67 +2037,56 @@ ${cssChunks.join('\n')}
                 const bodyEl = doc.querySelector<HTMLElement>('[data-epub-chapter]');
                 if (!bodyEl) return;
 
-                let frac = 0;
-                let topBlock = 0;
-                const blocks = bodyEl.querySelectorAll<HTMLElement>('[data-block-index]');
-
-                if (isVerticalRtlRef.current) {
-                    const maxScroll = Math.max(1, doc.documentElement.scrollWidth - win.innerWidth);
-                    frac = Math.min(1, Math.max(0, Math.abs(win.scrollX) / maxScroll));
-                    for (const block of blocks) {
-                        if (block.getBoundingClientRect().left <= win.innerWidth - 12) {
-                            topBlock = Number(block.getAttribute('data-block-index') ?? '0');
-                            break;
-                        }
-                    }
-                } else {
-                    const maxScroll = Math.max(
-                        1,
-                        doc.documentElement.scrollHeight - win.innerHeight,
-                    );
-                    frac = Math.min(1, Math.max(0, win.scrollY / maxScroll));
-                    for (const block of blocks) {
-                        if (block.getBoundingClientRect().bottom >= 12) {
-                            topBlock = Number(block.getAttribute('data-block-index') ?? '0');
-                            break;
-                        }
-                    }
-                }
+                const curIdx = safeIndexRef.current;
+                const curCh = chapters[curIdx];
+                const frac = isVerticalRtlRef.current
+                    ? Math.min(
+                          1,
+                          Math.max(
+                              0,
+                              Math.abs(win.scrollX) /
+                                  Math.max(1, doc.documentElement.scrollWidth - win.innerWidth),
+                          ),
+                      )
+                    : Math.min(
+                          1,
+                          Math.max(
+                              0,
+                              win.scrollY /
+                                  Math.max(1, doc.documentElement.scrollHeight - win.innerHeight),
+                          ),
+                      );
+                const anchor = captureScrollBlockAnchor(
+                    { top: 0, left: 0, right: win.innerWidth, bottom: win.innerHeight },
+                    bodyEl,
+                    curIdx,
+                    isVerticalRtlRef.current,
+                    frac,
+                );
+                liveAnchorRef.current = anchor;
 
                 latestCallbacksRef.current.onPageMetricsChange?.({
                     page: 0,
                     totalPages: 1,
-                    chapterIndex: safeIndex,
+                    chapterIndex: curIdx,
                     totalChapters,
                     chapterProgress: frac,
                     isPaginated: false,
                 });
                 latestCallbacksRef.current.onProgressChange({
-                    chapterIndex: safeIndex,
-                    blockIndex: topBlock,
+                    chapterIndex: curIdx,
+                    blockIndex: anchor.blockIndex,
                     charOffset: 0,
                     blockProgress: frac,
-                    percentage: (safeIndex + frac) / totalChapters,
-                    chapterTitle: chapter.title,
+                    percentage: (curIdx + frac) / totalChapters,
+                    chapterTitle: curCh?.title,
                 });
             });
         });
 
-        if (!isPaginatedRef.current) {
-            latestCallbacksRef.current.onPageMetricsChange?.({
-                page: 0,
-                totalPages: 1,
-                chapterIndex: safeIndex,
-                totalChapters,
-                chapterProgress: 0,
-                isPaginated: false,
-            });
-        }
         setIframeReadyNonce(n => n + 1);
     }, [
-        chapter,
         activeUrls,
-        safeIndex,
         totalChapters,
         chapters,
         extendInfiniteStreamInPlace,
@@ -1870,6 +2094,8 @@ ${cssChunks.join('\n')}
     ]);
 
     if (!chapter) return null;
+
+    const pulseVisualDir = turnPulse ? (isVerticalRtl ? -turnPulse.dir : turnPulse.dir) : 0;
 
     return (
         <div
@@ -1931,11 +2157,11 @@ ${cssChunks.join('\n')}
                         className="pointer-events-none absolute inset-0 z-20"
                         style={{
                             background:
-                                turnPulse.dir > 0
+                                pulseVisualDir > 0
                                     ? 'linear-gradient(90deg, transparent 76%, rgba(0,0,0,0.26) 95%, rgba(0,0,0,0.38))'
                                     : 'linear-gradient(270deg, transparent 76%, rgba(0,0,0,0.26) 95%, rgba(0,0,0,0.38))',
                             animation:
-                                turnPulse.dir > 0
+                                pulseVisualDir > 0
                                     ? 'or-cover-turn-next 240ms cubic-bezier(0.16, 1, 0.3, 1) forwards'
                                     : 'or-cover-turn-prev 240ms cubic-bezier(0.16, 1, 0.3, 1) forwards',
                         }}
@@ -1952,7 +2178,7 @@ ${cssChunks.join('\n')}
                             background:
                                 'linear-gradient(90deg, rgba(0,0,0,0.2) 0%, rgba(255,255,255,0.58) 34%, rgba(210,198,176,0.4) 58%, rgba(0,0,0,0.24) 80%, transparent 100%)',
                             animation:
-                                turnPulse.dir > 0
+                                pulseVisualDir > 0
                                     ? 'or-sim-curl-next 280ms cubic-bezier(0.22, 1, 0.36, 1) forwards'
                                     : 'or-sim-curl-prev 280ms cubic-bezier(0.22, 1, 0.36, 1) forwards',
                         }}

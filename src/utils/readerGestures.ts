@@ -152,3 +152,21 @@ export function resolveBoundaryOverscroll(
     if (dy > 0 && boundary.atTop) return 'prev';
     return null;
 }
+
+/**
+ * Boundary overscroll chapter switch for vertical-rl horizontal scroll containers:
+ * - At the left end (`atEnd`) and dragging rightward (`dx > 0`) -> advance to next chapter
+ * - At the right start (`atStart`) and dragging leftward (`dx < 0`) -> go to previous chapter
+ */
+export function resolveVerticalBoundaryOverscroll(
+    dx: number,
+    dy: number,
+    boundary: { atStart: boolean; atEnd: boolean },
+    thresholdPx = 65,
+): 'prev' | 'next' | null {
+    if (Math.abs(dx) < thresholdPx) return null;
+    if (Math.abs(dx) <= Math.abs(dy) * 1.3) return null;
+    if (dx > 0 && boundary.atEnd) return 'next';
+    if (dx < 0 && boundary.atStart) return 'prev';
+    return null;
+}

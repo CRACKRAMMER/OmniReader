@@ -423,7 +423,6 @@ export const PdfRenderer = forwardRef<
     const scrollSlotRefs = useRef<Array<HTMLDivElement | null>>([]);
     const lastNavNonce = useRef(-1);
     const programmaticScrollUntilRef = useRef(0);
-    const initialScrollRestoredRef = useRef(false);
     const currentPageRef = useRef(currentPage);
     const touchStartRef = useRef<{ x: number; y: number } | null>(null);
     const lastSwipeAtRef = useRef(0);
@@ -499,7 +498,6 @@ export const PdfRenderer = forwardRef<
     // Load PDF document + native outline + memory-safe incremental background text extraction
     useEffect(() => {
         let cancelled = false;
-        initialScrollRestoredRef.current = false;
 
         const loadingTask = openPdfDocument(pdfBytes);
 
@@ -684,21 +682,18 @@ export const PdfRenderer = forwardRef<
         });
     }, [navigationCommand, numPages, goToPage]);
 
-    // Scroll to initial saved locator page once PDF slots are mounted in scroll mode
+    // Restore current page whenever entering scroll mode (initial open OR switching paginated -> scroll!)
     useEffect(() => {
-        if (!pdfDoc || !isScroll || initialScrollRestoredRef.current) return;
-        initialScrollRestoredRef.current = true;
-        const initialTarget = currentPageRef.current;
-        if (initialTarget > 0) {
-            programmaticScrollUntilRef.current = Date.now() + 300;
-            const raf = requestAnimationFrame(() => {
-                scrollSlotRefs.current[initialTarget]?.scrollIntoView({
-                    block: 'start',
-                    behavior: 'auto',
-                });
+        if (!pdfDoc || !isScroll) return;
+        const targetPage = currentPageRef.current;
+        programmaticScrollUntilRef.current = Date.now() + 360;
+        const raf = requestAnimationFrame(() => {
+            scrollSlotRefs.current[targetPage]?.scrollIntoView({
+                block: 'start',
+                behavior: 'auto',
             });
-            return () => cancelAnimationFrame(raf);
-        }
+        });
+        return () => cancelAnimationFrame(raf);
     }, [pdfDoc, isScroll]);
 
     const stepPage = useCallback(

@@ -3,6 +3,7 @@ import {
     useCallback,
     useEffect,
     useImperativeHandle,
+    useLayoutEffect,
     useMemo,
     useRef,
     useState,
@@ -12,6 +13,7 @@ import rehypeHighlight from 'rehype-highlight';
 import rehypeRaw from 'rehype-raw';
 import rehypeSanitize from 'rehype-sanitize';
 import remarkGfm from 'remark-gfm';
+import { isTauriRuntime } from '../../providers/runtime.ts';
 import {
     createRehypeChineseScriptPlugin,
     useChineseScriptConverter,
@@ -25,12 +27,21 @@ import {
     resolveDomSelection,
     type SelectionResolution,
 } from '../../utils/domHighlights.ts';
-import { isTauriRuntime } from '../../providers/runtime.ts';
 import { MD_SANITIZE_SCHEMA } from '../../utils/markdownSanitize.ts';
 import { sanitizeFontFamily, scopeReaderCss } from '../../utils/readerCss.ts';
 import { resolveHorizontalSwipe, resolveTapAction } from '../../utils/readerGestures.ts';
+import {
+    captureScrollBlockAnchor,
+    scrollElementToBlock,
+    type ReadingAnchor,
+} from '../../utils/readingAnchor.ts';
 import { parseHttpUrl } from '../../utils/urlSafety.ts';
-import { PaginatedViewport, type PaginatedViewportHandle } from './PaginatedViewport.tsx';
+import { createRehypeVerticalNumbersPlugin } from '../../utils/verticalTypography.ts';
+import {
+    PaginatedViewport,
+    type PaginatedPageInfo,
+    type PaginatedViewportHandle,
+} from './PaginatedViewport.tsx';
 import type { ReaderPageMetrics, RendererHandle } from './TxtRenderer.tsx';
 
 export const MdRenderer = forwardRef<
@@ -64,24 +75,41 @@ export const MdRenderer = forwardRef<
     },
     ref,
 ) {
+    const initialAnchor = currentLocator?.snippet?.startsWith('#')
+        ? currentLocator.snippet.slice(1)
+        : undefined;
     const [seekState, setSeekState] = useState<{
         nonce: number;
         fraction?: number;
         blockIndex?: number;
+        blockOffsetRatio?: number;
         anchor?: string;
     }>({
         nonce: navigationCommand?.nonce ?? 0,
         blockIndex: currentLocator?.blockIndex,
+        blockOffsetRatio: 0,
         fraction: currentLocator?.blockProgress,
-        anchor: currentLocator?.snippet?.startsWith('#')
-            ? currentLocator.snippet.slice(1)
-            : undefined,
+        anchor: initialAnchor,
     });
 
     const scrollRef = useRef<HTMLDivElement | null>(null);
     const proseRef = useRef<HTMLDivElement | null>(null);
     const paginatedRef = useRef<PaginatedViewportHandle | null>(null);
     const lastNavNonce = useRef(-1);
+    const localSeekNonceRef = useRef(1000);
+    const lastAppliedScrollSeekKeyRef = useRef('');
+    const liveAnchorRef = useRef<ReadingAnchor>({
+        chapterIndex: 0,
+        blockIndex: currentLocator?.blockIndex ?? 0,
+        blockOffsetRatio: 0,
+        chapterFraction: currentLocator?.blockProgress ?? currentLocator?.percentage ?? 0,
+        anchor: initialAnchor,
+    });
+    const latestCallbacksRef = useRef({ onProgressChange, onPageMetricsChange });
+    useEffect(() => {
+        latestCallbacksRef.current = { onProgressChange, onPageMetricsChange };
+    }, [onProgressChange, onPageMetricsChange]);
+
     const recentHeadingJumpRef = useRef<{
         anchor?: string;
         title?: string;
@@ -116,16 +144,19 @@ export const MdRenderer = forwardRef<
         () => createRehypeChineseScriptPlugin(convertScript),
         [convertScript],
     );
+    const rehypeVerticalNumbersPlugin = useMemo(
+        () => createRehypeVerticalNumbersPlugin(isVerticalRtl),
+        [isVerticalRtl],
+    );
     const scopedCss = useMemo(() => scopeReaderCss(preferences.customCss), [preferences.customCss]);
     const safeFontFamily = useMemo(
         () => sanitizeFontFamily(preferences.fontFamily),
         [preferences.fontFamily],
     );
 
-    const annotateBlocksAndHighlights = useCallback(() => {
+    const tagBlockStructure = useCallback(() => {
         const root = proseRef.current;
         if (!root) return;
-        clearHighlightsInContainer(root);
         let blockIdx = 0;
         for (const child of Array.from(root.children)) {
             if (child instanceof HTMLElement) {
@@ -136,16 +167,37 @@ export const MdRenderer = forwardRef<
         for (const heading of root.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6')) {
             heading.setAttribute('data-md-toc-id', `md-toc-${headingIdx++}`);
         }
-        applyHighlightsInContainer(root, 0, annotations);
-    }, [annotations]);
+    }, []);
 
-    useEffect(() => {
+    // Tag block indices + apply highlights independently from scroll seeking
+    // (creating/editing highlights in scroll mode must NEVER reset scroll position!)
+    useLayoutEffect(() => {
         const root = proseRef.current;
-        annotateBlocksAndHighlights();
+        if (!root) return;
+        tagBlockStructure();
+        applyHighlightsInContainer(root, 0, annotations);
         return () => {
-            if (root) clearHighlightsInContainer(root);
+            clearHighlightsInContainer(root);
         };
-    }, [annotateBlocksAndHighlights, markdown, textScript, scriptRevision]);
+    }, [tagBlockStructure, annotations, markdown, textScript, scriptRevision, isVerticalRtl, isPaginated]);
+
+    // Preserve exact reading spot whenever switching scroll <-> paginated or horizontal <-> vertical-rl
+    const prevModeSigRef = useRef(`${isPaginated}:${isVerticalRtl}`);
+    useLayoutEffect(() => {
+        const nextSig = `${isPaginated}:${isVerticalRtl}`;
+        if (prevModeSigRef.current === nextSig) return;
+        prevModeSigRef.current = nextSig;
+
+        const anchor = liveAnchorRef.current;
+        const nextNonce = ++localSeekNonceRef.current;
+        setSeekState({
+            nonce: nextNonce,
+            blockIndex: anchor.blockIndex,
+            blockOffsetRatio: anchor.blockOffsetRatio,
+            fraction: anchor.chapterFraction,
+            anchor: undefined,
+        });
+    }, [isPaginated, isVerticalRtl]);
 
     const emitCurrentSelection = useCallback(() => {
         const root = proseRef.current;
@@ -187,9 +239,16 @@ export const MdRenderer = forwardRef<
             blockIndex: blockIdx,
             at: Date.now(),
         };
+        liveAnchorRef.current = {
+            chapterIndex: 0,
+            blockIndex: blockIdx ?? 0,
+            blockOffsetRatio: 0,
+            chapterFraction: pct ?? 0,
+            anchor,
+        };
 
         queueMicrotask(() => {
-            setSeekState({ nonce, blockIndex: blockIdx, fraction: pct, anchor });
+            setSeekState({ nonce, blockIndex: blockIdx, blockOffsetRatio: 0, fraction: pct, anchor });
         });
     }, [navigationCommand]);
 
@@ -207,51 +266,75 @@ export const MdRenderer = forwardRef<
         return () => container.removeEventListener('wheel', onWheel);
     }, [isPaginated, isVerticalRtl]);
 
+    // Scroll seek ONLY when seekState or scroll/direction mode genuinely changes (NEVER on annotation edits!)
     useEffect(() => {
         if (isPaginated) return;
         const container = scrollRef.current;
         const prose = proseRef.current;
         if (!container || !prose) return;
 
+        const seekKey = `${seekState.nonce}:${isPaginated}:${isVerticalRtl}`;
+        if (lastAppliedScrollSeekKeyRef.current === seekKey) return;
+        lastAppliedScrollSeekKeyRef.current = seekKey;
+
         const raf = requestAnimationFrame(() => {
-            annotateBlocksAndHighlights();
+            tagBlockStructure();
+            const frac =
+                seekState.fraction !== undefined && seekState.fraction > 0 ? seekState.fraction : 0;
+
             if (seekState.anchor) {
                 const safeAnchor = seekState.anchor.replace(/["\\]/g, '');
                 const headingTarget = prose.querySelector<HTMLElement>(
                     `[data-md-toc-id="${safeAnchor}"], [id="${safeAnchor}"]`,
                 );
                 if (headingTarget) {
-                    headingTarget.scrollIntoView({
-                        block: 'start',
-                        inline: isVerticalRtl ? 'start' : 'nearest',
-                        behavior: 'auto',
+                    scrollElementToBlock(container, headingTarget, isVerticalRtl, 0);
+                    latestCallbacksRef.current.onPageMetricsChange?.({
+                        page: 0,
+                        totalPages: 1,
+                        chapterIndex: 0,
+                        totalChapters: 1,
+                        chapterProgress: frac,
+                        isPaginated: false,
                     });
                     return;
                 }
             }
-            if (seekState.blockIndex !== undefined && seekState.blockIndex > 0) {
+            const hasBlockTarget =
+                seekState.blockIndex !== undefined &&
+                (seekState.blockIndex > 0 || (seekState.blockOffsetRatio ?? 0) > 0.01);
+            if (hasBlockTarget) {
                 const target = prose.querySelector<HTMLElement>(
                     `[data-block-index="${seekState.blockIndex}"]`,
                 );
                 if (target) {
-                    target.scrollIntoView({
-                        block: 'start',
-                        inline: isVerticalRtl ? 'start' : 'nearest',
-                        behavior: 'auto',
+                    scrollElementToBlock(
+                        container,
+                        target,
+                        isVerticalRtl,
+                        seekState.blockOffsetRatio ?? 0,
+                    );
+                    latestCallbacksRef.current.onPageMetricsChange?.({
+                        page: 0,
+                        totalPages: 1,
+                        chapterIndex: 0,
+                        totalChapters: 1,
+                        chapterProgress: frac,
+                        isPaginated: false,
                     });
                     return;
                 }
             }
-            const frac =
-                seekState.fraction !== undefined && seekState.fraction > 0 ? seekState.fraction : 0;
             if (isVerticalRtl) {
                 const maxScroll = Math.max(0, container.scrollWidth - container.clientWidth);
                 container.scrollLeft = -Math.round(frac * maxScroll);
             } else if (frac > 0) {
                 const maxScroll = Math.max(0, container.scrollHeight - container.clientHeight);
                 container.scrollTop = frac * maxScroll;
+            } else {
+                container.scrollTop = 0;
             }
-            onPageMetricsChange?.({
+            latestCallbacksRef.current.onPageMetricsChange?.({
                 page: 0,
                 totalPages: 1,
                 chapterIndex: 0,
@@ -261,7 +344,7 @@ export const MdRenderer = forwardRef<
             });
         });
         return () => cancelAnimationFrame(raf);
-    }, [isPaginated, isVerticalRtl, seekState, annotateBlocksAndHighlights, onPageMetricsChange]);
+    }, [isPaginated, isVerticalRtl, seekState, tagBlockStructure]);
 
     const resolveVisibleHeading = useCallback(
         (containerEl: HTMLElement | null): {
@@ -315,31 +398,27 @@ export const MdRenderer = forwardRef<
             const prose = proseRef.current;
             if (!container || !prose) return;
 
-            let pct = 0;
-            let topBlock = 0;
-            const blocks = prose.querySelectorAll<HTMLElement>('[data-block-index]');
+            const containerRect = container.getBoundingClientRect();
+            const pct = isVerticalRtl
+                ? Math.min(
+                      1,
+                      Math.max(
+                          0,
+                          Math.abs(container.scrollLeft) /
+                              Math.max(1, container.scrollWidth - container.clientWidth),
+                      ),
+                  )
+                : Math.min(
+                      1,
+                      Math.max(
+                          0,
+                          container.scrollTop /
+                              Math.max(1, container.scrollHeight - container.clientHeight),
+                      ),
+                  );
 
-            if (isVerticalRtl) {
-                const maxScroll = Math.max(1, container.scrollWidth - container.clientWidth);
-                pct = Math.min(1, Math.max(0, Math.abs(container.scrollLeft) / maxScroll));
-                const rightEdge = container.getBoundingClientRect().right;
-                for (const el of blocks) {
-                    if (el.getBoundingClientRect().left <= rightEdge - 12) {
-                        topBlock = Number(el.getAttribute('data-block-index') ?? '0');
-                        break;
-                    }
-                }
-            } else {
-                const maxScroll = Math.max(1, container.scrollHeight - container.clientHeight);
-                pct = Math.min(1, Math.max(0, container.scrollTop / maxScroll));
-                const topEdge = container.getBoundingClientRect().top;
-                for (const el of blocks) {
-                    if (el.getBoundingClientRect().bottom >= topEdge + 12) {
-                        topBlock = Number(el.getAttribute('data-block-index') ?? '0');
-                        break;
-                    }
-                }
-            }
+            const anchor = captureScrollBlockAnchor(containerRect, prose, 0, isVerticalRtl, pct);
+            liveAnchorRef.current = anchor;
 
             onPageMetricsChange?.({
                 page: 0,
@@ -353,7 +432,7 @@ export const MdRenderer = forwardRef<
             if (recent && Date.now() - recent.at < 450) {
                 onProgressChange({
                     chapterIndex: 0,
-                    blockIndex: recent.blockIndex ?? topBlock,
+                    blockIndex: recent.blockIndex ?? anchor.blockIndex,
                     charOffset: 0,
                     blockProgress: pct,
                     percentage: pct,
@@ -365,7 +444,7 @@ export const MdRenderer = forwardRef<
             const visible = resolveVisibleHeading(container);
             onProgressChange({
                 chapterIndex: 0,
-                blockIndex: topBlock,
+                blockIndex: anchor.blockIndex,
                 charOffset: 0,
                 blockProgress: pct,
                 percentage: pct,
@@ -376,7 +455,13 @@ export const MdRenderer = forwardRef<
     }, [isPaginated, isVerticalRtl, onPageMetricsChange, onProgressChange, resolveVisibleHeading]);
 
     const handlePageInfoChange = useCallback(
-        (info: { page: number; totalPages: number; fraction: number }) => {
+        (info: PaginatedPageInfo) => {
+            liveAnchorRef.current = {
+                chapterIndex: 0,
+                blockIndex: info.blockIndex,
+                blockOffsetRatio: info.blockOffsetRatio,
+                chapterFraction: info.fraction,
+            };
             onPageMetricsChange?.({
                 page: info.page,
                 totalPages: info.totalPages,
@@ -389,7 +474,7 @@ export const MdRenderer = forwardRef<
             if (recent && Date.now() - recent.at < 450) {
                 onProgressChange({
                     chapterIndex: 0,
-                    blockIndex: recent.blockIndex ?? 0,
+                    blockIndex: recent.blockIndex ?? info.blockIndex,
                     charOffset: 0,
                     blockProgress: info.fraction,
                     percentage: info.fraction,
@@ -398,11 +483,12 @@ export const MdRenderer = forwardRef<
                 });
                 return;
             }
-            const host = proseRef.current?.closest<HTMLElement>('[data-testid="paginated-viewport"]') ?? null;
+            const host =
+                proseRef.current?.closest<HTMLElement>('[data-testid="paginated-viewport"]') ?? null;
             const visible = resolveVisibleHeading(host);
             onProgressChange({
                 chapterIndex: 0,
-                blockIndex: visible.blockIndex ?? 0,
+                blockIndex: info.blockIndex,
                 charOffset: 0,
                 blockProgress: info.fraction,
                 percentage: info.fraction,
@@ -584,6 +670,7 @@ export const MdRenderer = forwardRef<
                     [rehypeSanitize, MD_SANITIZE_SCHEMA],
                     rehypeScriptPlugin,
                     rehypeHighlight,
+                    rehypeVerticalNumbersPlugin,
                 ]}
                 components={{
                     a: ({ href, children, ...props }) => {
@@ -628,6 +715,8 @@ export const MdRenderer = forwardRef<
         </div>
     );
 
+    const layoutKey = `${textScript}:${scriptRevision}:${preferences.fontSize}:${fontWeight}:${fontScaleX}:${letterSpacing}:${preferences.lineHeight}:${marginTop}:${marginBottom}:${marginLeft}:${marginRight}`;
+
     return (
         <div className="relative flex-1 min-h-0 flex flex-col">
             {scopedCss ? <style>{scopedCss}</style> : null}
@@ -646,9 +735,11 @@ export const MdRenderer = forwardRef<
                             tapZonesEnabled={tapZonesEnabled}
                             tapZoneLeftRatio={preferences.tapZoneLeftRatio}
                             tapZoneRightRatio={preferences.tapZoneRightRatio}
-                            contentKey={`md:${markdown.length}:${writingDirection}:${textScript}:${scriptRevision}:${preferences.fontSize}:${fontWeight}:${fontScaleX}:${letterSpacing}:${preferences.lineHeight}:${marginTop}:${marginBottom}:${marginLeft}:${marginRight}`}
+                            contentKey={`md:${markdown.length}`}
+                            layoutKey={layoutKey}
                             seekFraction={seekState.fraction}
                             seekBlockIndex={seekState.blockIndex}
+                            seekBlockOffsetRatio={seekState.blockOffsetRatio}
                             seekAnchor={seekState.anchor}
                             seekNonce={seekState.nonce}
                             onPageInfoChange={handlePageInfoChange}

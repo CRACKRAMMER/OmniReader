@@ -1,7 +1,7 @@
 {
   "name": "omnireader",
   "private": true,
-  "version": "2.1.0",
+  "version": "2.1.1",
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -16,7 +16,7 @@
     "android:build": "tauri android build --apk",
     "package:local": "bash scripts/package-local.sh",
     "test": "node --experimental-strip-types --test tests/*.test.mjs",
-    "test:e2e": "npm run build && node tests/mockOblpAcceptance.mjs"
+    "test:e2e": "npm run build && node tests/mockOblpAcceptance.mjs && node tests/readerFixesE2e.mjs"
   },
   "dependencies": {
     "@noble/hashes": "^2.4.0",
