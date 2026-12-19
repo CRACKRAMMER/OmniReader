@@ -1,3 +1,4 @@
+import { Button as IconButton, Card, Input } from '@crackrammer/prism-design-react';
 import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
 import { useI18n } from '../../i18n/index.ts';
 import { useStore } from '../../stores/createStore.ts';
@@ -218,15 +219,16 @@ export function ShelfView({
             </div>
 
             {/* Filter Toolbar */}
-            <div className="flex flex-col gap-3 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-3.5 shadow-[var(--shadow-card)]">
+            <Card className="flex flex-col gap-3 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-3.5 shadow-[var(--shadow-card)]">
                 <div className="flex flex-wrap items-center gap-2">
                     <div className="relative flex-1 min-w-[180px] w-full sm:w-auto">
                         <IconSearch
                             size={15}
                             className="absolute left-3 top-1/2 -translate-y-1/2 text-[var(--text-muted)]"
                         />
-                        <input
+                        <Input
                             type="search"
+                            nativeAppearance
                             value={filters.query}
                             onChange={e => setLibraryFilters({ query: e.target.value })}
                             placeholder={t('shelf.searchPlaceholder')}
@@ -329,8 +331,9 @@ export function ShelfView({
                         ) : null}
 
                         <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
-                            <button
-                                type="button"
+                            <IconButton
+                                iconOnly
+                                icon={<IconGrid size={15} />}
                                 onClick={() => setLibraryFilters({ viewMode: 'grid' })}
                                 aria-label="Grid view"
                                 className={`p-1.5 rounded-md cursor-pointer ${
@@ -338,11 +341,10 @@ export function ShelfView({
                                         ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs'
                                         : 'text-[var(--text-muted)]'
                                 }`}
-                            >
-                                <IconGrid size={15} />
-                            </button>
-                            <button
-                                type="button"
+                            />
+                            <IconButton
+                                iconOnly
+                                icon={<IconList size={15} />}
                                 onClick={() => setLibraryFilters({ viewMode: 'list' })}
                                 aria-label="List view"
                                 className={`p-1.5 rounded-md cursor-pointer ${
@@ -350,9 +352,7 @@ export function ShelfView({
                                         ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs'
                                         : 'text-[var(--text-muted)]'
                                 }`}
-                            >
-                                <IconList size={15} />
-                            </button>
+                            />
                         </div>
                     </div>
                 </div>
@@ -391,15 +391,15 @@ export function ShelfView({
                         );
                     })}
 
-                    <button
-                        type="button"
+                    <Button
+                        variant="plain"
                         onClick={() => onOpenCollectionModal(null)}
                         data-testid="shelf-new-collection-btn"
                         className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs border border-dashed border-[var(--border-strong)] text-[var(--text-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)] cursor-pointer"
                     >
                         <IconPlus size={12} />
                         {t('shelf.newCollection')}
-                    </button>
+                    </Button>
 
                     {activeCollection ? (
                         <div className="ml-auto flex items-center gap-1">
@@ -410,22 +410,21 @@ export function ShelfView({
                             >
                                 {t('common.edit')}
                             </Button>
-                            <button
-                                type="button"
+                            <IconButton
+                                iconOnly
+                                icon={<IconTrash size={14} />}
                                 onClick={() => setDeleteCollectionTarget(activeCollection)}
                                 aria-label={t('shelf.deleteCollection')}
                                 className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] cursor-pointer"
-                            >
-                                <IconTrash size={14} />
-                            </button>
+                            />
                         </div>
                     ) : null}
                 </div>
-            </div>
+            </Card>
 
             {/* Batch Action Bar */}
             {selectMode && selectedIds.length > 0 ? (
-                <div
+                <Card
                     data-testid="shelf-batch-bar"
                     className="rounded-xl bg-[var(--bg-surface)] border border-[var(--accent)] px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 shadow-[var(--shadow-card)]"
                 >
@@ -469,7 +468,7 @@ export function ShelfView({
                             {t('shelf.batchEvict')}
                         </Button>
                     </div>
-                </div>
+                </Card>
             ) : null}
 
             {/* Book Grid or List */}
@@ -575,22 +574,22 @@ export function ShelfView({
                                             </span>
                                         </div>
                                     </div>
-                                    <button
-                                        type="button"
+                                    <Button
+                                        variant="plain"
                                         onClick={() => onOpenDetail(book)}
                                         aria-label={t('detail.title')}
                                         data-testid={`shelf-detail-${book.id}`}
                                         className="px-1 py-0.5 rounded text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
                                     >
                                         ···
-                                    </button>
+                                    </Button>
                                 </div>
                             </div>
                         );
                     })}
                 </div>
             ) : (
-                <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] divide-y divide-[var(--border-subtle)] overflow-hidden shadow-[var(--shadow-card)]">
+                <Card className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] divide-y divide-[var(--border-subtle)] overflow-hidden shadow-[var(--shadow-card)]">
                     {visibleBooks.map(book => {
                         const selected = selectedIds.includes(book.id);
                         return (
@@ -640,7 +639,7 @@ export function ShelfView({
                                         size="sm"
                                         variant="ghost"
                                         onClick={() => onOpenDetail(book)}
-                                        className="whitespace-nowrap px-2"
+                                        className="whitespace-nowrap"
                                     >
                                         {t('common.edit')}
                                     </Button>
@@ -648,7 +647,7 @@ export function ShelfView({
                             </div>
                         );
                     })}
-                </div>
+                </Card>
             )}
 
             {hasMore ? (

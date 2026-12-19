@@ -1,3 +1,4 @@
+import { Checkbox, Form, Input, Segmented } from '@crackrammer/prism-design-react';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { useI18n } from '../../i18n/index.ts';
 import {
@@ -17,7 +18,6 @@ import { pushToast } from '../../stores/toastStore.ts';
 import { Badge } from '../ui/Badge.tsx';
 import { Button } from '../ui/Button.tsx';
 import { IconCloud, IconSync, IconTrash } from '../ui/Icons.tsx';
-import { SegmentedControl } from '../ui/SegmentedControl.tsx';
 
 export function CloudSyncSection() {
     const { t } = useI18n();
@@ -210,8 +210,8 @@ export function CloudSyncSection() {
                     {t('settings.cloudSyncDesc')}
                 </p>
 
-                <SegmentedControl<CloudSyncProviderKind>
-                    ariaLabel={t('settings.cloudSyncTitle')}
+                <Segmented<CloudSyncProviderKind>
+                    aria-label={t('settings.cloudSyncTitle')}
                     value={activeKind}
                     onChange={setActiveKind}
                     className="w-full"
@@ -222,7 +222,7 @@ export function CloudSyncSection() {
                 />
 
                 {activeKind === 'webdav' ? (
-                    <form
+                    <Form
                         onSubmit={e => void handleSaveWebDav(e)}
                         data-testid="cloud-webdav-panel"
                         className="flex flex-col gap-3"
@@ -242,7 +242,7 @@ export function CloudSyncSection() {
                             <span className="font-medium text-[var(--text-secondary)]">
                                 {t('settings.webdavUrl')}
                             </span>
-                            <input
+                            <Input
                                 type="url"
                                 required
                                 value={davUrl}
@@ -258,7 +258,7 @@ export function CloudSyncSection() {
                                 <span className="font-medium text-[var(--text-secondary)]">
                                     {t('settings.webdavUsername')}
                                 </span>
-                                <input
+                                <Input
                                     type="text"
                                     value={davUser}
                                     onChange={e => setDavUser(e.target.value)}
@@ -271,8 +271,9 @@ export function CloudSyncSection() {
                                 <span className="font-medium text-[var(--text-secondary)]">
                                     {t('settings.webdavPassword')}
                                 </span>
-                                <input
+                                <Input
                                     type="password"
+                                    visibilityToggle={false}
                                     value={davPass}
                                     onChange={e => setDavPass(e.target.value)}
                                     placeholder={
@@ -285,8 +286,9 @@ export function CloudSyncSection() {
                         </div>
 
                         <label className="flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer">
-                            <input
-                                type="checkbox"
+                            <Checkbox
+                                nativeAppearance
+                                wrapLabel={false}
                                 checked={davSyncBooks}
                                 onChange={e => setDavSyncBooks(e.target.checked)}
                                 data-testid="webdav-sync-books-checkbox"
@@ -343,7 +345,7 @@ export function CloudSyncSection() {
                                 </>
                             ) : null}
                         </div>
-                    </form>
+                    </Form>
                 ) : (
                     <div data-testid="cloud-gdrive-panel" className="flex flex-col gap-3">
                         <div className="flex items-center justify-between gap-2">
@@ -361,7 +363,7 @@ export function CloudSyncSection() {
                             <span className="font-medium text-[var(--text-secondary)]">
                                 {t('settings.gdriveClientId')}
                             </span>
-                            <input
+                            <Input
                                 type="text"
                                 value={gdriveClientId}
                                 onChange={e => setGdriveClientId(e.target.value)}
@@ -372,8 +374,9 @@ export function CloudSyncSection() {
                         </label>
 
                         <label className="flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer">
-                            <input
-                                type="checkbox"
+                            <Checkbox
+                                nativeAppearance
+                                wrapLabel={false}
                                 checked={gdriveSyncBooks}
                                 onChange={e => {
                                     const next = e.target.checked;

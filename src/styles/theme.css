@@ -1,4 +1,15 @@
+@layer theme, base, pd, components, utilities;
 @import "tailwindcss";
+@import "@crackrammer/prism-design-react/button.css";
+@import "@crackrammer/prism-design-react/card.css";
+@import "@crackrammer/prism-design-react/checkbox.css";
+@import "@crackrammer/prism-design-react/form.css";
+@import "@crackrammer/prism-design-react/input.css";
+@import "@crackrammer/prism-design-react/segmented.css";
+@import "@crackrammer/prism-design-react/slider.css";
+@import "@crackrammer/prism-design-react/tag.css";
+@import "@crackrammer/prism-design-react/textarea.css";
+@import "./controls.css";
 
 :root,
 [data-theme="light"] {

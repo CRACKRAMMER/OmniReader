@@ -1,3 +1,4 @@
+import { Button as IconButton } from '@crackrammer/prism-design-react';
 import { useEffect, useId, useRef } from 'react';
 import { useI18n } from '../../i18n/index.ts';
 import type { WritingDirection } from '../../types/index.ts';
@@ -104,14 +105,13 @@ export function ShortcutsModal({
                 <h1 id={titleId} className="text-base font-semibold m-0">
                     {t('reader.shortcutsTitle')}
                 </h1>
-                <button
-                    type="button"
+                <IconButton
+                    iconOnly
+                    icon={<IconClose size={17} />}
                     onClick={() => dialogRef.current?.close()}
                     aria-label={t('common.close')}
                     className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] cursor-pointer"
-                >
-                    <IconClose size={17} />
-                </button>
+                />
             </div>
 
             <div className="px-5 py-4 flex flex-col gap-2.5 max-h-[70vh] overflow-y-auto">

@@ -183,6 +183,216 @@ async function closeSettings(page) {
     }
 }
 
+// Exercise the existing Select inside settings without connecting to a real source.
+async function verifySourceControls(page, width, count) {
+    const id = name => page.getByTestId(name);
+    const server = new URL(page.url()).origin;
+    const discovery = server + '/.well-known/omnireader';
+    const auth = [
+        { type: 'pairing_token', pair_url: '/pair' },
+        { type: 'bearer_token' },
+        { type: 'none' },
+        { type: 'pairing_token', scope: 'catalog', pair_url: '/pair' },
+        { type: 'bearer_token', scope: 'catalog' },
+        { type: 'none', scope: 'public_catalog' },
+    ];
+    await page.route(discovery, route => route.fulfill({
+        json: {
+            protocol: 'omnireader-library',
+            protocol_version: 1,
+            server: { name: 'Test Library', software: 'mock', version: '1' },
+            api_base: '/protocol/v1',
+            capabilities: ['catalog.read'],
+            auth: auth.slice(0, count),
+        },
+    }));
+    await page.setViewportSize({ width, height: 800 });
+    await id('mobile-settings-btn').click();
+    await id('settings-tab-sources').click();
+    await id('source-url-input').fill(server);
+    await id('source-discover-btn').click();
+    const trigger = id('source-auth-method-select');
+    const list = id('source-auth-method-select-listbox');
+    await verifyMaskedInput(id('source-pairing-secret'), id('source-connect-btn'));
+    await trigger.click();
+    await list.waitFor();
+    assert.equal(await list.getByRole('option').count(), count);
+    assert.equal((await list.boundingBox()).width === width, width < 640 && count > 5);
+    await list.getByRole('option').nth(1).click();
+    await list.waitFor({ state: 'hidden' });
+    assert.equal(await trigger.getAttribute('data-select-value'), 'bearer_token:');
+    assert.ok(await trigger.evaluate(el => el === document.activeElement));
+    const field = id('source-bearer-token');
+    await verifyMaskedInput(field, id('source-connect-btn'));
+    const back = () => page.evaluate(() =>
+        !window.dispatchEvent(new Event('omnireader-back', { cancelable: true })),
+    );
+    await trigger.click();
+    await list.waitFor();
+    await page.keyboard.press('Escape');
+    await list.waitFor({ state: 'hidden' });
+    assert.ok(await trigger.evaluate(el => el === document.activeElement));
+    await trigger.click();
+    await list.waitFor();
+    assert.ok(await back());
+    await list.waitFor({ state: 'hidden' });
+    assert.equal(await id('settings-modal').getAttribute('data-state'), 'open');
+    assert.ok(await trigger.evaluate(el => el === document.activeElement));
+    await trigger.click();
+    await list.waitFor();
+    const target = await id('settings-back-btn').boundingBox();
+    if (count === 6) await page.touchscreen.tap(target.x + 4, target.y + 4);
+    else await page.mouse.click(target.x + 4, target.y + 4);
+    await list.waitFor({ state: 'hidden' });
+    assert.equal(await id('settings-modal').getAttribute('data-state'), 'open',
+        'Outside click reached settings back button');
+    assert.ok(await trigger.evaluate(el => el === document.activeElement));
+    assert.equal(await field.inputValue(), 'sample');
+    assert.ok(await back());
+    await id('settings-modal').waitFor({ state: 'hidden' });
+    await page.unroute(discovery);
+}
+
+async function verifyMaskedInput(field, next) {
+    await field.waitFor();
+    assert.equal(await field.getAttribute('type'), 'password');
+    assert.equal(await field.locator('..').locator('button').count(), 0);
+    await field.fill('sample');
+    await field.press('Tab');
+    assert.ok(await next.evaluate(el => el === document.activeElement));
+    // Observe native submit without handing the synthetic form to a provider.
+    await field.evaluate(el => {
+        el.form.addEventListener('submit', event => {
+            event.preventDefault();
+            event.stopPropagation();
+            el.dataset.submitted = event.submitter?.dataset.testid;
+        }, { once: true });
+    });
+    await field.press('Enter');
+    assert.equal(await field.getAttribute('data-submitted'),
+        await field.evaluate(el => el.form.querySelector('button[type="submit"]').dataset.testid));
+}
+
+async function verifySelectHandoff(page) {
+    const id = name => page.getByTestId(name);
+    const format = id('shelf-format-filter');
+    const status = id('shelf-status-filter');
+    const back = () => page.evaluate(() =>
+        !window.dispatchEvent(new Event('omnireader-back', { cancelable: true })),
+    );
+    for (const width of [360, 1280]) {
+        await page.setViewportSize({ width, height: 800 });
+        await id(width === 360 ? 'mobile-nav-shelf' : 'nav-tab-shelf').click();
+        await format.press('ArrowDown');
+        await id('shelf-format-filter-listbox').waitFor();
+        await page.keyboard.press('Tab');
+        assert.ok(await status.evaluate(el => el === document.activeElement));
+        assert.equal(await page.getByRole('listbox').count(), 0);
+        await page.keyboard.press('ArrowDown');
+        await id('shelf-status-filter-listbox').waitFor();
+        // A direct focus change can also open another menu without a Tab event.
+        await format.press('ArrowDown');
+        await id('shelf-format-filter-listbox').waitFor();
+        assert.equal(await page.getByRole('listbox').count(), 1);
+        assert.ok(await back());
+        await id('shelf-format-filter-listbox').waitFor({ state: 'hidden' });
+        assert.ok(await id('shelf-view').isVisible());
+        assert.ok(await format.evaluate(el => el === document.activeElement));
+        assert.ok(await back());
+        await id('shelf-view').waitFor({ state: 'hidden' });
+    }
+}
+
+async function verifySettingsControls(page) {
+    const appearance = page.getByTestId('settings-general-appearance');
+    const themes = appearance.getByRole('radiogroup').first().getByRole('radio');
+    await themes.first().press('Home');
+    for (const [index, theme] of ['light', 'sepia', 'dark'].entries()) {
+        if (index) await page.keyboard.press('ArrowRight');
+        await page.locator(`html[data-theme="${theme}"]`).waitFor();
+        assert.equal(await themes.nth(index).getAttribute('aria-checked'), 'true');
+        assert.ok(await themes.nth(index).evaluate(el => el === document.activeElement));
+        assert.equal(await themes.nth(index).evaluate(el => el.offsetHeight), 27);
+    }
+    await page.keyboard.press('Tab');
+    const languages = appearance.getByRole('radiogroup').nth(1).getByRole('radio');
+    assert.ok(await languages.first().evaluate(el => el === document.activeElement));
+    await page.keyboard.press('End');
+    await page.locator('html[lang="en"]').waitFor();
+    const density = page.getByTestId('settings-shelf-columns').getByRole('radio');
+    await density.first().press('End');
+    assert.equal(await density.last().getAttribute('aria-checked'), 'true');
+    await page.getByTestId('settings-tab-sync').click();
+    const cloud = page.getByTestId('settings-cloud-sync-section');
+    await page.getByTestId('webdav-url-input').fill('https://example.org/books');
+    const password = page.getByTestId('webdav-password-input');
+    await verifyMaskedInput(password, page.getByTestId('webdav-sync-books-checkbox'));
+    await cloud.getByRole('radio', { name: 'Google Drive' }).click();
+    await page.getByTestId('cloud-gdrive-panel').waitFor();
+    await page.keyboard.press('ArrowLeft');
+    assert.equal(await page.getByTestId('webdav-url-input').inputValue(), 'https://example.org/books');
+    assert.equal(await password.inputValue(), 'sample');
+    assert.equal(await page.getByTestId('webdav-save-test-btn').getAttribute('type'), 'submit');
+    await page.keyboard.press('Escape');
+    await page.getByTestId('settings-modal').waitFor({ state: 'hidden' });
+    await page.reload({ waitUntil: 'networkidle' });
+    await page.locator('html[lang="en"][data-theme="dark"]').waitFor();
+    await page.getByTestId('open-settings-btn').click();
+    assert.equal(await density.last().getAttribute('aria-checked'), 'true');
+    await density.nth(1).click();
+    await themes.first().click();
+    await languages.first().click();
+    await page.keyboard.press('Escape');
+    await page.getByTestId('settings-modal').waitFor({ state: 'hidden' });
+    assert.equal(await page.locator('[data-pd-root]').count(), 1);
+}
+
+// Hold the lazy renderer until the user has already navigated to a heading.
+// The short document keeps both headings on the same spread.
+async function verifyDelayedMarkdownToc(browser, url) {
+    const context = await browser.newContext({
+        viewport: { width: 1280, height: 820 },
+        serviceWorkers: 'block',
+    });
+    const page = await context.newPage();
+    const id = name => page.getByTestId(name);
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    try {
+        await page.route('**/MdRenderer-*.js', async route => {
+            await gate;
+            await route.continue();
+        });
+        await page.goto(url);
+        const content = Buffer.from('# First\n\nShort text.\n\n## Section Two\n\nMore text.\n');
+        await importLocalFile(page, 'lazy-toc.md', 'text/markdown', content);
+        await page.setViewportSize({ width: 360, height: 800 });
+        await id('mobile-nav-shelf').click();
+        await id('shelf-view').getByText('lazy-toc').first().click();
+        await id('reader-btn-toc').click();
+        const second = id('toc-item-md-toc-1');
+        await second.click();
+        await id('reader-drawer').waitFor({ state: 'hidden' });
+        assert.equal(await id('md-reader-content').count(), 0);
+        release();
+        await id('md-reader-content').waitFor();
+        await id('reader-btn-toc').click();
+        await second.waitFor();
+        assert.equal(await second.getAttribute('data-toc-active'), 'true');
+        await page.setViewportSize({ width: 375, height: 800 });
+        await page.evaluate(() => new Promise(resolve =>
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+        assert.equal(await second.getAttribute('data-toc-active'), 'true');
+        await id('toc-item-md-toc-0').click();
+        await id('reader-drawer').waitFor({ state: 'hidden' });
+        await id('reader-btn-toc').click();
+        assert.equal(await id('toc-item-md-toc-0').getAttribute('data-toc-active'), 'true');
+    } finally {
+        release();
+        await context.close();
+    }
+}
+
 async function run() {
     const spa = await startSpaServer();
     const browser = await chromium.launch({
@@ -192,6 +402,7 @@ async function run() {
     const errors = [];
 
     try {
+        await verifyDelayedMarkdownToc(browser, spa.url);
         const context = await browser.newContext({ viewport: { width: 1280, height: 820 } });
         const page = await context.newPage();
         page.on('pageerror', err => errors.push(`pageerror: ${err.message}`));
@@ -624,6 +835,22 @@ async function run() {
             restoredTxtScrollTop > 120,
             `TXT initial scroll restore dropped back to top! saved=${savedTxtScrollTop}, restored=${restoredTxtScrollTop}`,
         );
+        sheet = await openLayoutSettings(page);
+        const tabs = sheet.getByRole('radiogroup').first().getByRole('radio');
+        assert.equal(await sheet.getByRole('radiogroup').first().locator('[tabindex="0"]').count(), 1);
+        await tabs.first().press('End');
+        assert.equal(await tabs.last().getAttribute('aria-checked'), 'true');
+        await page.keyboard.press('Home');
+        await page.keyboard.press('ArrowRight');
+        await page.getByTestId('typo-themes-panel').waitFor();
+        await page.keyboard.press('ArrowLeft');
+        assert.equal(await tabs.first().getAttribute('aria-checked'), 'true');
+        await closeSettings(page);
+        assert.equal(
+            await page.getByTestId('txt-scroll-container').evaluate(el => el.scrollTop),
+            restoredTxtScrollTop,
+            'Arrow keys in the layout panel must not turn pages',
+        );
         await page.getByTestId('reader-exit-btn').click();
 
         // 4b. EPUB Vertical-RL Scroll Mode (Bug #2 from full code review: html vs body dual scroll container)
@@ -666,7 +893,11 @@ async function run() {
         await closeSettings(page);
         await page.getByTestId('reader-exit-btn').click();
 
-        // 4c. Check for Updates & View Releases UI
+        // 4c. Settings keyboard navigation, theme changes and form state
+        await page.getByTestId('open-settings-btn').click();
+        await verifySettingsControls(page);
+
+        // 4d. Check for Updates & View Releases UI
         await page.route('https://api.github.com/repos/CRACKRAMMER/OmniReader/releases/latest', route =>
             route.fulfill({
                 status: 200,
@@ -692,6 +923,15 @@ async function run() {
             .getAttribute('data-update-status');
         assert.equal(updateStatus, 'update-available', 'Expected update-available banner for v9.9.9');
         await page.getByTestId('download-update-btn').waitFor();
+
+        const controls = await browser.newPage({ hasTouch: true, serviceWorkers: 'block' });
+        controls.on('pageerror', err => errors.push(err.message));
+        await controls.goto(spa.url);
+        for (const width of [639, 640]) {
+            for (const count of [5, 6]) await verifySourceControls(controls, width, count);
+        }
+        await verifySelectHandoff(controls);
+        await controls.close();
 
         assert.deepEqual(errors, [], `Unexpected browser errors: ${errors.join('; ')}`);
         console.log(

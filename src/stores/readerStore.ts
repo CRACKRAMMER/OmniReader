@@ -124,6 +124,8 @@ let lastLibraryProgressPushMs = 0;
 let pendingProgressRecord: ReadingProgressRecord | null = null;
 let prefPersistTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingPrefsToPersist: ReaderPreferences | null = null;
+let readingLifecycleStarted = false;
+let trackerPaused = false;
 let trackerSliceStartMs = 0;
 let trackerLastActivityMs = 0;
 let trackerInterval: ReturnType<typeof setInterval> | null = null;
@@ -174,11 +176,12 @@ export function computeActiveReadingSeconds(
 }
 
 export function markReadingActivity(nowMs = Date.now()): void {
+    if (trackerPaused || !readerStore.getState().activeBookId) return;
     const prevAnchor = trackerLastActivityMs || trackerSliceStartMs;
     if (trackerSliceStartMs && prevAnchor && nowMs > prevAnchor + IDLE_READING_CAP_MS) {
         // Resuming after an idle period: start a fresh active slice so the idle gap is never counted
         trackerSliceStartMs = nowMs;
-    } else if (!trackerSliceStartMs && readerStore.getState().activeBookId) {
+    } else if (!trackerSliceStartMs) {
         trackerSliceStartMs = nowMs;
     }
     trackerLastActivityMs = nowMs;
@@ -190,18 +193,18 @@ export async function flushReadingSession(nowMs = Date.now(), minSeconds = 5): P
 
     const activityAnchor = trackerLastActivityMs || trackerSliceStartMs;
     const idleDeadline = activityAnchor + IDLE_READING_CAP_MS;
-    const isIdleExpired = nowMs >= idleDeadline;
+    const endSlice = trackerPaused || nowMs >= idleDeadline;
     const durationSec = computeActiveReadingSeconds(trackerSliceStartMs, activityAnchor, nowMs);
 
     if (durationSec < minSeconds) {
-        if (isIdleExpired) {
+        if (endSlice) {
             trackerSliceStartMs = 0;
         }
         return;
     }
 
     const endedAt = Math.min(nowMs, idleDeadline);
-    trackerSliceStartMs = isIdleExpired ? 0 : nowMs;
+    trackerSliceStartMs = endSlice ? 0 : nowMs;
     const { deviceId } = await ensureIdentity();
     const startedAt = Math.max(0, endedAt - durationSec * 1000);
     const session: ReadingSessionRecord = {
@@ -219,12 +222,44 @@ export async function flushReadingSession(nowMs = Date.now(), minSeconds = 5): P
     notifyPendingChanged();
 }
 
+export function startReadingLifecycle(): void {
+    if (readingLifecycleStarted || typeof window === 'undefined' || typeof document === 'undefined') return;
+    readingLifecycleStarted = true;
+
+    // WebView visibility and Activity callbacks can arrive in either order.
+    let androidPaused = false;
+    const update = () => {
+        const paused = androidPaused || document.visibilityState === 'hidden';
+        if (paused === trackerPaused) return;
+        trackerPaused = paused;
+        if (paused) {
+            // End the slice synchronously, even when it is too short to persist.
+            void flushReadingSession(Date.now(), 1);
+            void flushPendingProgress();
+            void flushPendingPreferences();
+        } else if (trackerLastActivityMs) {
+            markReadingActivity();
+        }
+    };
+
+    document.addEventListener('visibilitychange', update);
+    window.addEventListener('omnireader-pause', () => {
+        androidPaused = true;
+        update();
+    });
+    window.addEventListener('omnireader-resume', () => {
+        androidPaused = false;
+        update();
+    });
+    update();
+}
+
 function startTracker(nowMs = Date.now()): void {
-    trackerSliceStartMs = nowMs;
+    trackerSliceStartMs = trackerPaused ? 0 : nowMs;
     trackerLastActivityMs = nowMs;
     if (!trackerInterval && typeof setInterval !== 'undefined') {
         trackerInterval = setInterval(() => {
-            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+            if (trackerPaused) return;
             void flushReadingSession(Date.now(), 5);
         }, 30_000);
         const maybeTimer = trackerInterval as unknown as { unref?: () => void };
@@ -353,6 +388,7 @@ export async function openBookInReader(bookId: BookId): Promise<boolean> {
     if (prevId && prevId !== bookId) {
         await flushPendingProgress();
         await flushReadingSession(Date.now(), 1);
+        stopTracker();
     }
 
     ++searchNonce;

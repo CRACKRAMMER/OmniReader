@@ -1,3 +1,4 @@
+import { Form, Input, Textarea } from '@crackrammer/prism-design-react';
 import { useState, type FormEvent } from 'react';
 import { useI18n } from '../../i18n/index.ts';
 import { createLibraryCollection, updateLibraryCollection } from '../../stores/libraryStore.ts';
@@ -66,12 +67,12 @@ function CollectionModalForm({
     };
 
     return (
-        <form onSubmit={e => void handleSubmit(e)} className="flex flex-col gap-4">
+        <Form onSubmit={e => void handleSubmit(e)} className="flex flex-col gap-4">
             <label className="flex flex-col gap-1.5 text-sm">
                 <span className="font-medium text-[var(--text-secondary)]">
                     {t('shelf.collectionName')}
                 </span>
-                <input
+                <Input
                     type="text"
                     required
                     maxLength={120}
@@ -86,7 +87,7 @@ function CollectionModalForm({
                 <span className="font-medium text-[var(--text-secondary)]">
                     {t('shelf.collectionDesc')}
                 </span>
-                <textarea
+                <Textarea
                     rows={3}
                     maxLength={500}
                     value={description}
@@ -109,6 +110,6 @@ function CollectionModalForm({
                     {t('common.save')}
                 </Button>
             </div>
-        </form>
+        </Form>
     );
 }

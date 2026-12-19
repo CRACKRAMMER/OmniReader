@@ -140,6 +140,7 @@ export const PaginatedViewport = forwardRef<
     const lastSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
     const currentPageRef = useRef(0);
     const totalPagesRef = useRef(1);
+    const selectedAnchorRef = useRef(seekAnchor);
     const strideRef = useRef(832);
     const widthRef = useRef(800);
     const verticalStopsRef = useRef<VerticalPageStop[]>([{ start: 0, width: 800 }]);
@@ -248,6 +249,21 @@ export const PaginatedViewport = forwardRef<
                 );
                 blockIndex = captured.blockIndex;
                 blockOffsetRatio = captured.blockOffsetRatio;
+                // An explicit heading can share a page with earlier headings. Preserve it
+                // across initial lazy mounting and reflow, but only on its actual spread.
+                const anchor = selectedAnchorRef.current;
+                if (anchor) {
+                    const heading = colEl.querySelector<HTMLElement>(
+                        `[data-md-toc-id="${CSS.escape(anchor)}"][data-block-index]`,
+                    );
+                    const start = heading && resolvePaginatedElementDistance(colEl, heading, isVerticalRtl);
+                    if (heading && start !== null && start >= win.start - 2 && start < win.start + win.width) {
+                        blockIndex = Number(heading.dataset.blockIndex);
+                        blockOffsetRatio = 0;
+                    } else {
+                        selectedAnchorRef.current = undefined;
+                    }
+                }
             }
             lastVisibleAnchorRef.current = { blockIndex, blockOffsetRatio, fraction };
             callbacksRef.current.onPageInfoChange?.({
@@ -492,6 +508,7 @@ export const PaginatedViewport = forwardRef<
                 return;
             }
 
+            selectedAnchorRef.current = seekAnchor;
             measureAndSync(
                 seekFraction !== undefined ? seekFraction : chapterChanged ? 0 : undefined,
                 seekBlockIndex,

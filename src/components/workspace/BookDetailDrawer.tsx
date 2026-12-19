@@ -1,3 +1,4 @@
+import { Form, Input, Segmented, Textarea } from '@crackrammer/prism-design-react';
 import { useMemo, useRef, useState, type FormEvent } from 'react';
 import { useI18n } from '../../i18n/index.ts';
 import { useStore } from '../../stores/createStore.ts';
@@ -35,7 +36,6 @@ import { Button } from '../ui/Button.tsx';
 import { ConfirmDialog } from '../ui/ConfirmDialog.tsx';
 import { Drawer } from '../ui/Drawer.tsx';
 import { IconImage, IconUpload } from '../ui/Icons.tsx';
-import { SegmentedControl } from '../ui/SegmentedControl.tsx';
 import { Select } from '../ui/Select.tsx';
 
 async function drawSourceToJpegBlob(
@@ -459,12 +459,12 @@ function BookDetailInner({
                     </div>
                 ) : null}
 
-                <form onSubmit={e => void handleSave(e)} className="flex flex-col gap-4">
+                <Form onSubmit={e => void handleSave(e)} className="flex flex-col gap-4">
                     <label className="flex flex-col gap-1 text-xs">
                         <span className="font-medium text-[var(--text-secondary)]">
                             {t('detail.bookTitle')}
                         </span>
-                        <input
+                        <Input
                             type="text"
                             value={title}
                             onChange={e => setTitle(e.target.value)}
@@ -477,7 +477,7 @@ function BookDetailInner({
                         <span className="font-medium text-[var(--text-secondary)]">
                             {t('detail.author')}
                         </span>
-                        <input
+                        <Input
                             type="text"
                             value={author}
                             onChange={e => setAuthor(e.target.value)}
@@ -489,7 +489,7 @@ function BookDetailInner({
                         <span className="font-medium text-[var(--text-secondary)]">
                             {t('detail.tags')}
                         </span>
-                        <input
+                        <Input
                             type="text"
                             value={tagsInput}
                             onChange={e => setTagsInput(e.target.value)}
@@ -501,7 +501,8 @@ function BookDetailInner({
                         <span className="font-medium text-[var(--text-secondary)]">
                             {t('detail.readingStatus')}
                         </span>
-                        <SegmentedControl<ReadingStatus>
+                        <Segmented<ReadingStatus>
+                            aria-label={t('detail.readingStatus')}
                             value={readingStatus}
                             onChange={setReadingStatus}
                             options={[
@@ -544,7 +545,7 @@ function BookDetailInner({
                         <span className="font-medium text-[var(--text-secondary)]">
                             {t('detail.description')}
                         </span>
-                        <textarea
+                        <Textarea
                             rows={3}
                             value={description}
                             onChange={e => setDescription(e.target.value)}
@@ -560,7 +561,7 @@ function BookDetailInner({
                     >
                         {t('common.save')}
                     </Button>
-                </form>
+                </Form>
 
                 <div className="mt-6 pt-5 border-t border-[var(--border-subtle)] flex flex-col gap-2.5">
                     {book.hasLocalPayload && pushableEntries.length > 0 ? (

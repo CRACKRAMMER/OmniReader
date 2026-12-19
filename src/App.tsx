@@ -1,4 +1,6 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
+import { ControlsProvider } from './components/ui/ControlsProvider.tsx';
+import { consumeSelectBack } from './components/ui/selectBack.ts';
 import { ToastViewport } from './components/ui/Toast.tsx';
 import { AppShell } from './components/workspace/AppShell.tsx';
 import { BookDetailDrawer } from './components/workspace/BookDetailDrawer.tsx';
@@ -22,12 +24,10 @@ import {
     setLibrarySourceFilter,
 } from './stores/libraryStore.ts';
 import {
-    flushPendingPreferences,
-    flushPendingProgress,
-    flushReadingSession,
     hydrateReaderStore,
     openBookInReader,
     readerStore,
+    startReadingLifecycle,
 } from './stores/readerStore.ts';
 import { hydrateReadingStats } from './stores/statsStore.ts';
 import {
@@ -77,6 +77,7 @@ export function App() {
 
     // Hydrate IndexedDB stores + book sources + optional OAuth callback + background sync on startup
     useEffect(() => {
+        startReadingLifecycle();
         let cancelled = false;
         const boot = async () => {
             await Promise.all([hydrateLocalLibrary(), hydrateReaderStore()]);
@@ -139,10 +140,10 @@ export function App() {
         syncAndroidSystemBars(preferences.theme);
     }, [preferences.theme, preferences.locale]);
 
-    // Android MainActivity lifecycle bridges ('omnireader-back', 'omnireader-pause')
+    // Android MainActivity back navigation
     useEffect(() => {
         const onAndroidBack = (e: Event) => {
-            if (e.defaultPrevented) return;
+            if (e.defaultPrevented || consumeSelectBack(e)) return;
             if (readerStore.getState().activeBookId) {
                 return;
             }
@@ -172,17 +173,9 @@ export function App() {
             }
         };
 
-        const onAndroidPause = () => {
-            void flushPendingProgress();
-            void flushPendingPreferences();
-            void flushReadingSession(Date.now(), 1);
-        };
-
         window.addEventListener('omnireader-back', onAndroidBack);
-        window.addEventListener('omnireader-pause', onAndroidPause);
         return () => {
             window.removeEventListener('omnireader-back', onAndroidBack);
-            window.removeEventListener('omnireader-pause', onAndroidPause);
         };
     }, [importOpen, settingsOpen, collectionModal.open, detailBookId]);
 
@@ -234,7 +227,7 @@ export function App() {
     }, [activeBookTitle]);
 
     return (
-        <>
+        <ControlsProvider theme={preferences.theme} locale={preferences.locale}>
             {fontFaceCss ? <style id="or-imported-fonts">{fontFaceCss}</style> : null}
 
             {activeBookId ? (
@@ -310,7 +303,7 @@ export function App() {
             />
 
             <ToastViewport />
-        </>
+        </ControlsProvider>
     );
 }
 

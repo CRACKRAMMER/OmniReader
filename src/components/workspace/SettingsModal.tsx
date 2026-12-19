@@ -1,3 +1,4 @@
+import { Button as IconButton, Card, Checkbox, Form, Input, Segmented } from '@crackrammer/prism-design-react';
 import {
     useCallback,
     useEffect,
@@ -85,7 +86,6 @@ import {
     IconTrash,
     IconUpload,
 } from '../ui/Icons.tsx';
-import { SegmentedControl } from '../ui/SegmentedControl.tsx';
 import { Select } from '../ui/Select.tsx';
 import { CloudSyncSection } from './CloudSyncSection.tsx';
 
@@ -936,15 +936,14 @@ function SettingsModalInner({
                             </Button>
                         ) : null}
                     </div>
-                    <button
-                        type="button"
+                    <IconButton
+                        iconOnly
+                        icon={<IconTrash size={14} />}
                         onClick={() => setRemoveTarget(src)}
                         aria-label={t('settings.removeSource')}
                         data-testid={`source-remove-${src.id}`}
                         className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] cursor-pointer shrink-0 ml-auto"
-                    >
-                        <IconTrash size={14} />
-                    </button>
+                    />
                 </div>
 
                 {tokenManagerSourceId === src.id && !src.sessionExpired ? (
@@ -961,7 +960,7 @@ function SettingsModalInner({
                             </p>
                         </div>
 
-                        <form
+                        <Form
                             onSubmit={e => void handleCreatePersonalToken(e, src.id)}
                             className="flex flex-col gap-2.5"
                         >
@@ -970,7 +969,7 @@ function SettingsModalInner({
                                     <span className="font-medium text-[var(--text-secondary)]">
                                         {t('settings.tokenDeviceLabel')}
                                     </span>
-                                    <input
+                                    <Input
                                         type="text"
                                         required
                                         value={newTokenDevice}
@@ -1012,8 +1011,9 @@ function SettingsModalInner({
                                                     key={libItem.id}
                                                     className="inline-flex items-center gap-1.5 text-xs text-[var(--text-primary)] cursor-pointer rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-1"
                                                 >
-                                                    <input
-                                                        type="checkbox"
+                                                    <Checkbox
+                                                        nativeAppearance
+                                                        wrapLabel={false}
                                                         checked={checked}
                                                         onChange={() =>
                                                             setNewTokenLibIds(prev =>
@@ -1042,7 +1042,7 @@ function SettingsModalInner({
                                     {t('settings.tokenGenerateBtn')}
                                 </Button>
                             </div>
-                        </form>
+                        </Form>
 
                         {mintedPersonalToken ? (
                             <div
@@ -1143,11 +1143,11 @@ function SettingsModalInner({
                 {mode === 'sync' ? t('settings.addSyncTitle') : t('settings.addSourceTitle')}
             </div>
 
-            <form
+            <Form
                 onSubmit={e => void handleDiscover(e, mode)}
-                className="flex flex-wrap sm:flex-nowrap gap-2"
+                className="flex flex-row flex-wrap sm:flex-nowrap gap-2"
             >
-                <input
+                <Input
                     type="url"
                     required
                     value={serverUrl}
@@ -1165,7 +1165,7 @@ function SettingsModalInner({
                 >
                     {t('settings.discoverBtn')}
                 </Button>
-            </form>
+            </Form>
 
             {discovered ? (
                 <div
@@ -1180,13 +1180,13 @@ function SettingsModalInner({
                                 version: discovered.document.server.version,
                             })}
                         </span>
-                        <button
-                            type="button"
+                        <Button
+                            variant="plain"
                             onClick={resetWizard}
                             className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                         >
                             {t('common.cancel')}
-                        </button>
+                        </Button>
                     </div>
 
                     {availableAuthMethods.length === 0 ? (
@@ -1235,7 +1235,7 @@ function SettingsModalInner({
                                     <span className="font-medium text-[var(--text-secondary)]">
                                         {t('settings.sourceName')}
                                     </span>
-                                    <input
+                                    <Input
                                         type="text"
                                         value={customName}
                                         onChange={e => setCustomName(e.target.value)}
@@ -1270,8 +1270,9 @@ function SettingsModalInner({
 
                             {!isTauriRuntime() && selectedAuthType !== 'none' ? (
                                 <label className="flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer">
-                                    <input
-                                        type="checkbox"
+                                    <Checkbox
+                                        nativeAppearance
+                                        wrapLabel={false}
                                         checked={persistWeb}
                                         onChange={e => setPersistWeb(e.target.checked)}
                                     />
@@ -1291,7 +1292,7 @@ function SettingsModalInner({
                                     </Button>
                                 </div>
                             ) : (
-                                <form
+                                <Form
                                     onSubmit={e => void handleConnectNonOAuth(e)}
                                     className="flex flex-col gap-3"
                                 >
@@ -1301,7 +1302,7 @@ function SettingsModalInner({
                                                 <span className="font-medium text-[var(--text-secondary)]">
                                                     {t('settings.deviceName')}
                                                 </span>
-                                                <input
+                                                <Input
                                                     type="text"
                                                     required
                                                     value={deviceName}
@@ -1318,8 +1319,9 @@ function SettingsModalInner({
                                                           ? t('settings.syncPassword')
                                                           : t('settings.masterSecret')}
                                                 </span>
-                                                <input
+                                                <Input
                                                     type="password"
+                                                    visibilityToggle={false}
                                                     required
                                                     value={masterSecret}
                                                     onChange={e => setMasterSecret(e.target.value)}
@@ -1333,8 +1335,9 @@ function SettingsModalInner({
                                             <span className="font-medium text-[var(--text-secondary)]">
                                                 {t('settings.bearerToken')}
                                             </span>
-                                            <input
+                                            <Input
                                                 type="password"
+                                                visibilityToggle={false}
                                                 required
                                                 value={bearerToken}
                                                 onChange={e => setBearerToken(e.target.value)}
@@ -1374,7 +1377,7 @@ function SettingsModalInner({
                                                     : t('settings.connectBtn')}
                                         </Button>
                                     </div>
-                                </form>
+                                </Form>
                             )}
                         </>
                     )}
@@ -1407,8 +1410,8 @@ function SettingsModalInner({
                 >
                     <div className="max-w-5xl mx-auto w-full h-14 px-3 sm:px-6 flex items-center justify-between gap-3">
                         <div className="flex items-center gap-2 min-w-0">
-                            <button
-                                type="button"
+                            <Button
+                                variant="plain"
                                 onClick={onClose}
                                 data-testid="settings-back-btn"
                                 aria-label={t('common.back')}
@@ -1416,7 +1419,7 @@ function SettingsModalInner({
                             >
                                 <IconChevronLeft size={18} />
                                 <span>{t('common.back')}</span>
-                            </button>
+                            </Button>
                             <span
                                 aria-hidden="true"
                                 className="h-4 w-px bg-[var(--border-subtle)] shrink-0"
@@ -1514,8 +1517,8 @@ function SettingsModalInner({
                                                 <span className="text-xs font-medium text-[var(--text-secondary)]">
                                                     {t('typo.theme')}
                                                 </span>
-                                                <SegmentedControl<ThemeMode>
-                                                    ariaLabel={t('typo.theme')}
+                                                <Segmented<ThemeMode>
+                                                    aria-label={t('typo.theme')}
                                                     value={preferences.theme}
                                                     onChange={theme =>
                                                         void updateReaderPreferences({ theme })
@@ -1541,8 +1544,8 @@ function SettingsModalInner({
                                                 <span className="text-xs font-medium text-[var(--text-secondary)]">
                                                     {t('settings.language')}
                                                 </span>
-                                                <SegmentedControl<Locale>
-                                                    ariaLabel={t('settings.language')}
+                                                <Segmented<Locale>
+                                                    aria-label={t('settings.language')}
                                                     value={locale}
                                                     onChange={setLocale}
                                                     className="w-full"
@@ -1562,8 +1565,8 @@ function SettingsModalInner({
                                         <p className="text-xs text-[var(--text-secondary)] m-0 leading-relaxed">
                                             {t('settings.shelfDensityHint')}
                                         </p>
-                                        <SegmentedControl<'2' | '3' | '4'>
-                                            ariaLabel={t('settings.shelfDensityTitle')}
+                                        <Segmented<'2' | '3' | '4'>
+                                            aria-label={t('settings.shelfDensityTitle')}
                                             value={String(shelfColumns) as '2' | '3' | '4'}
                                             onChange={cols =>
                                                 void updateReaderPreferences({
@@ -1621,8 +1624,8 @@ function SettingsModalInner({
                                         <span className="text-xs font-medium text-[var(--text-secondary)]">
                                             {t('typo.mode')}
                                         </span>
-                                        <SegmentedControl<'paginated' | 'scroll'>
-                                            ariaLabel={t('typo.mode')}
+                                        <Segmented<'paginated' | 'scroll'>
+                                            aria-label={t('typo.mode')}
                                             value={
                                                 preferences.paginationMode === 'scroll'
                                                     ? 'scroll'
@@ -1658,8 +1661,9 @@ function SettingsModalInner({
                                                         {t('typo.wideDoubleColHint')}
                                                     </div>
                                                 </div>
-                                                <input
-                                                    type="checkbox"
+                                                <Checkbox
+                                                    nativeAppearance
+                                                    wrapLabel={false}
                                                     checked={
                                                         preferences.paginationMode ===
                                                         'paginated-double'
@@ -1797,7 +1801,7 @@ function SettingsModalInner({
                                                         <span className="font-medium text-[var(--text-secondary)]">
                                                             {t('settings.deviceName')}
                                                         </span>
-                                                        <input
+                                                        <Input
                                                             type="text"
                                                             value={syncDeviceNameDraft}
                                                             onChange={e =>
@@ -1831,8 +1835,9 @@ function SettingsModalInner({
                                                 </div>
 
                                                 <label className="flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer">
-                                                    <input
-                                                        type="checkbox"
+                                                    <Checkbox
+                                                        nativeAppearance
+                                                        wrapLabel={false}
                                                         checked={sync.autoSync}
                                                         onChange={e =>
                                                             void updateSyncPreferences({
@@ -1885,9 +1890,9 @@ function SettingsModalInner({
                                     </SettingsCard>
 
                                     {/* Third-Party Cloud Sync (Google Drive / WebDAV) */}
-                                    <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] shadow-[var(--shadow-card)] p-4 sm:p-5">
+                                    <Card className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] shadow-[var(--shadow-card)] p-4 sm:p-5">
                                         <CloudSyncSection />
-                                    </div>
+                                    </Card>
                                 </>
                             ) : null}
 
@@ -2117,8 +2122,8 @@ function SettingsModalInner({
                                                                         updateResult.currentVersion,
                                                                 })}
                                                             </span>
-                                                            <button
-                                                                type="button"
+                                                            <Button
+                                                                variant="plain"
                                                                 onClick={() =>
                                                                     void handleOpenReleases(
                                                                         updateResult.releaseUrl,
@@ -2127,7 +2132,7 @@ function SettingsModalInner({
                                                                 className="text-[var(--accent)] hover:underline cursor-pointer shrink-0"
                                                             >
                                                                 {t('settings.viewReleases')}
-                                                            </button>
+                                                            </Button>
                                                         </>
                                                     )}
                                                 </div>

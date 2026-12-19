@@ -462,6 +462,17 @@ class MainActivity : TauriActivity() {
     }
   }
 
+  override fun onResume() {
+    super.onResume()
+    try {
+      readerWebView?.evaluateJavascript(
+        "window.dispatchEvent(new Event('omnireader-resume'))", null
+      )
+    } catch (_: RuntimeException) {
+      // The WebView may not be ready on the first resume.
+    }
+  }
+
   override fun onPause() {
     try {
       readerWebView?.evaluateJavascript(

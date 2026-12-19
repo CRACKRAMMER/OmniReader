@@ -57,6 +57,7 @@ import {
     refreshReaderAnnotationsAndPrefs,
     setReaderDeviceNameCache,
     setRemoteProgressOffer,
+    startReadingLifecycle,
 } from './readerStore.ts';
 import { hydrateReadingStats } from './statsStore.ts';
 import { registerSyncBridge } from './storeBridge.ts';
@@ -1039,6 +1040,7 @@ export async function revokeSourcePersonalToken(
 export function startBackgroundSyncLifecycle(): void {
     if (lifecycleStarted || typeof window === 'undefined') return;
     lifecycleStarted = true;
+    startReadingLifecycle();
 
     window.addEventListener('online', () => {
         const s = syncStore.getState();
@@ -1051,12 +1053,7 @@ export function startBackgroundSyncLifecycle(): void {
 
     if (typeof document !== 'undefined') {
         document.addEventListener('visibilitychange', () => {
-            if (document.visibilityState === 'hidden') {
-                void flushPendingPreferences();
-                void flushPendingProgress();
-                void flushReadingSession(Date.now(), 5);
-                return;
-            }
+            if (document.visibilityState === 'hidden') return;
             const s = syncStore.getState();
             if (s.autoSync && hasActiveSyncSource()) {
                 void syncNow().catch(() => {});

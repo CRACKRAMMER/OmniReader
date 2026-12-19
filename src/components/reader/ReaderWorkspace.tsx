@@ -1,3 +1,4 @@
+import { Button as IconButton, Checkbox, Slider } from '@crackrammer/prism-design-react';
 import {
     lazy,
     Suspense,
@@ -55,6 +56,7 @@ import {
     normalizeToolbarConfig,
     resolveReaderPalette,
 } from '../../utils/readerThemes.ts';
+import { consumeSelectBack } from '../ui/selectBack.ts';
 import { Button } from '../ui/Button.tsx';
 import {
     IconBookmark,
@@ -254,25 +256,16 @@ export function ReaderWorkspace() {
         setChromeVisible(v => !v);
     }, [pendingSelection, brightnessOpen, clearNativeSelection]);
 
-    // Flush progress & active reading slice on tab hide / close
+    // Flush on close even if the page has not been hidden yet.
     useEffect(() => {
         if (!activeBookId) return;
-        const onVisibility = () => {
-            if (document.visibilityState === 'hidden') {
-                void flushPendingProgress();
-                void flushPendingPreferences();
-                void flushReadingSession(Date.now(), 1);
-            }
-        };
         const onBeforeUnload = () => {
             void flushPendingProgress();
             void flushPendingPreferences();
             void flushReadingSession(Date.now(), 1);
         };
-        document.addEventListener('visibilitychange', onVisibility);
         window.addEventListener('beforeunload', onBeforeUnload);
         return () => {
-            document.removeEventListener('visibilitychange', onVisibility);
             window.removeEventListener('beforeunload', onBeforeUnload);
         };
     }, [activeBookId]);
@@ -281,7 +274,7 @@ export function ReaderWorkspace() {
     useEffect(() => {
         if (!activeBookId) return;
         const onAndroidBack = (e: Event) => {
-            if (e.defaultPrevented) return;
+            if (e.defaultPrevented || consumeSelectBack(e)) return;
             if (lightboxImage) {
                 setLightboxImage(null);
                 e.preventDefault();
@@ -351,6 +344,7 @@ export function ReaderWorkspace() {
     useEffect(() => {
         if (!activeBookId) return;
         const onKeyDown = (e: KeyboardEvent) => {
+            if (e.defaultPrevented) return;
             const target = e.target as HTMLElement | null;
             const tag = target?.tagName?.toLowerCase();
             if (
@@ -830,7 +824,6 @@ export function ReaderWorkspace() {
                         size="sm"
                         onClick={() => void closeReader()}
                         data-testid="reader-exit-btn"
-                        className="shrink-0 px-2 sm:px-3"
                     >
                         <IconChevronLeft size={17} />
                         <span className="hidden sm:inline">{t('reader.exit')}</span>
@@ -851,9 +844,9 @@ export function ReaderWorkspace() {
                         {topTools.map(actionId => {
                             const meta = getToolMeta(actionId);
                             return (
-                                <button
+                                <Button
                                     key={actionId}
-                                    type="button"
+                                    variant="plain"
                                     onClick={meta.onClick}
                                     aria-label={meta.label}
                                     title={meta.label}
@@ -867,7 +860,7 @@ export function ReaderWorkspace() {
                                     }`}
                                 >
                                     {meta.icon}
-                                </button>
+                                </Button>
                             );
                         })}
                     </div>
@@ -1054,8 +1047,9 @@ export function ReaderWorkspace() {
                         className="pointer-events-auto mx-3 sm:mx-5 mb-2 rounded-2xl bg-[var(--bg-surface)]/98 backdrop-blur-md border border-[var(--border-strong)] px-4 py-2.5 shadow-[var(--shadow-float)] flex flex-wrap items-center gap-3 text-xs"
                     >
                         <label className="inline-flex items-center gap-1.5 text-[var(--text-secondary)] cursor-pointer shrink-0">
-                            <input
-                                type="checkbox"
+                            <Checkbox
+                                nativeAppearance
+                                wrapLabel={false}
                                 checked={preferences.followSystemBrightness}
                                 onChange={e =>
                                     void updateReaderPreferences({
@@ -1066,8 +1060,8 @@ export function ReaderWorkspace() {
                             />
                             <span>{t('reader.followSystemBrightness')}</span>
                         </label>
-                        <input
-                            type="range"
+                        <Slider
+                            nativeAppearance
                             min={0.15}
                             max={1}
                             step={0.05}
@@ -1125,8 +1119,9 @@ export function ReaderWorkspace() {
                                 data-testid="reader-progress-bar-row"
                                 className="px-3 sm:px-5 pt-2 pb-1.5 flex items-center gap-2.5"
                             >
-                                <button
-                                    type="button"
+                                <IconButton
+                                    iconOnly
+                                    icon={<IconChevronLeft size={17} />}
                                     onClick={() =>
                                         isVerticalRtl
                                             ? rendererRef.current?.next()
@@ -1137,12 +1132,10 @@ export function ReaderWorkspace() {
                                     }
                                     data-testid="reader-footer-prev"
                                     className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] cursor-pointer shrink-0"
-                                >
-                                    <IconChevronLeft size={17} />
-                                </button>
+                                />
 
-                                <input
-                                    type="range"
+                                <Slider
+                                    nativeAppearance
                                     min={0}
                                     max={1000}
                                     step={1}
@@ -1160,8 +1153,9 @@ export function ReaderWorkspace() {
                                     {pctDisplay}%
                                 </span>
 
-                                <button
-                                    type="button"
+                                <IconButton
+                                    iconOnly
+                                    icon={<IconChevronRight size={17} />}
                                     onClick={() =>
                                         isVerticalRtl
                                             ? rendererRef.current?.prev()
@@ -1172,9 +1166,7 @@ export function ReaderWorkspace() {
                                     }
                                     data-testid="reader-footer-next"
                                     className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] cursor-pointer shrink-0"
-                                >
-                                    <IconChevronRight size={17} />
-                                </button>
+                                />
                             </div>
                         ) : null}
 
@@ -1192,9 +1184,9 @@ export function ReaderWorkspace() {
                                 {bottomTools.map(actionId => {
                                     const meta = getToolMeta(actionId);
                                     return (
-                                        <button
+                                        <Button
                                             key={actionId}
-                                            type="button"
+                                            variant="plain"
                                             onClick={meta.onClick}
                                             aria-label={meta.label}
                                             title={meta.label}
@@ -1209,7 +1201,7 @@ export function ReaderWorkspace() {
                                             <span className="truncate max-w-full">
                                                 {meta.shortLabel}
                                             </span>
-                                        </button>
+                                        </Button>
                                     );
                                 })}
                             </div>

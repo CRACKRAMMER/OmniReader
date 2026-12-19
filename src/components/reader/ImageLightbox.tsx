@@ -1,5 +1,7 @@
+import { Button as IconButton } from '@crackrammer/prism-design-react';
 import { useEffect, useState } from 'react';
 import { useI18n } from '../../i18n/index.ts';
+import { Button } from '../ui/Button.tsx';
 import { IconClose } from '../ui/Icons.tsx';
 
 export interface LightboxImage {
@@ -59,23 +61,22 @@ export function ImageLightbox({
                 onClick={e => e.stopPropagation()}
                 className="flex items-center justify-between gap-3 px-4 py-3 text-white/90 shrink-0"
             >
-                <button
-                    type="button"
+                <Button
+                    variant="plain"
                     onClick={handleCycleZoom}
                     data-testid="image-lightbox-zoom"
                     className="px-3 py-1.5 rounded-full bg-white/12 hover:bg-white/20 text-xs font-mono tabular-nums cursor-pointer transition-colors"
                 >
                     {Math.round(zoom * 100)}%
-                </button>
-                <button
-                    type="button"
+                </Button>
+                <IconButton
+                    iconOnly
+                    icon={<IconClose size={18} />}
                     onClick={handleClose}
                     aria-label={t('common.close')}
                     data-testid="image-lightbox-close"
                     className="p-2 rounded-full bg-white/12 hover:bg-white/20 text-white cursor-pointer transition-colors"
-                >
-                    <IconClose size={18} />
-                </button>
+                />
             </div>
 
             {/* Scrollable / zoomable image stage */}

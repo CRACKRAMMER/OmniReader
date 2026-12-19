@@ -1,3 +1,4 @@
+import { Checkbox, Slider } from '@crackrammer/prism-design-react';
 import { useRef } from 'react';
 import { useI18n, type I18nKey } from '../../i18n/index.ts';
 import type {
@@ -129,8 +130,9 @@ export function ReaderDisplaySettingsPanel({
                     <span className="text-xs font-semibold text-[var(--text-primary)]">
                         {title}
                     </span>
-                    <input
-                        type="checkbox"
+                    <Checkbox
+                        nativeAppearance
+                        wrapLabel={false}
                         checked={cfg.enabled}
                         data-testid={`toggle-${prefix}-info-bar`}
                         onChange={e => patchBar(which, { enabled: e.target.checked })}
@@ -186,8 +188,9 @@ export function ReaderDisplaySettingsPanel({
                         })}
                     </div>
                 </div>
-                <input
-                    type="checkbox"
+                <Checkbox
+                    nativeAppearance
+                    wrapLabel={false}
                     checked={tapZonesEnabled}
                     data-testid="toggle-tap-zones"
                     onChange={e => onUpdate({ tapZonesEnabled: e.target.checked })}
@@ -329,8 +332,8 @@ export function ReaderDisplaySettingsPanel({
                                 <span>{t('reader.tapZoneLeft')}</span>
                                 <span className="font-mono tabular-nums">{leftPct}%</span>
                             </div>
-                            <input
-                                type="range"
+                            <Slider
+                                nativeAppearance
                                 min={0}
                                 max={80}
                                 step={5}
@@ -345,8 +348,8 @@ export function ReaderDisplaySettingsPanel({
                                 <span>{t('reader.tapZoneRight')}</span>
                                 <span className="font-mono tabular-nums">{rightPct}%</span>
                             </div>
-                            <input
-                                type="range"
+                            <Slider
+                                nativeAppearance
                                 min={0}
                                 max={80}
                                 step={5}
@@ -387,8 +390,9 @@ export function ReaderDisplaySettingsPanel({
                                 {t('reader.tocAutoCloseHint')}
                             </div>
                         </div>
-                        <input
-                            type="checkbox"
+                        <Checkbox
+                            nativeAppearance
+                            wrapLabel={false}
                             checked={preferences.tocAutoClose !== false}
                             data-testid="toggle-toc-auto-close"
                             onChange={e => onUpdate({ tocAutoClose: e.target.checked })}

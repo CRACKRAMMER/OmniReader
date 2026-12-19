@@ -1,3 +1,4 @@
+import { Button as IconButton, Form, Input } from '@crackrammer/prism-design-react';
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useI18n } from '../../i18n/index.ts';
 import { useChineseScriptConverter } from '../../services/chineseScript.ts';
@@ -497,29 +498,31 @@ export function ReaderDrawer({
 
             {displayTab === 'toc' && tocItems.length > 0 ? (
                 <div className="flex items-center gap-1.5">
-                    <input
+                    <Input
                         type="search"
+                        nativeAppearance
                         value={tocFilter}
                         onChange={e => setTocFilter(e.target.value)}
                         placeholder={t('reader.tocFilterPlaceholder')}
                         data-testid="toc-filter-input"
                         className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-xs text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
                     />
-                    <button
-                        type="button"
+                    <Button
+                        variant="plain"
                         onClick={() => setTocReversed(v => !v)}
                         data-testid="toc-sort-toggle"
                         className="h-8 px-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--accent)] cursor-pointer shrink-0 whitespace-nowrap"
                     >
                         {tocReversed ? t('reader.tocOrderDesc') : t('reader.tocOrderAsc')}
-                    </button>
+                    </Button>
                 </div>
             ) : null}
 
             {displayTab === 'search' ? (
-                <form onSubmit={handleSearchSubmit} className="flex items-center gap-2">
-                    <input
+                <Form onSubmit={handleSearchSubmit} className="flex flex-row items-center gap-2">
+                    <Input
                         type="search"
+                        nativeAppearance
                         value={localQuery}
                         onChange={e => handleSearchInput(e.target.value)}
                         placeholder={t('reader.searchPlaceholder')}
@@ -527,7 +530,7 @@ export function ReaderDrawer({
                         autoFocus
                         className="flex-1 min-w-0 h-9 px-3 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
                     />
-                </form>
+                </Form>
             ) : null}
         </>
     );
@@ -592,24 +595,23 @@ export function ReaderDrawer({
                                     </p>
                                 </button>
                                 <div className="flex items-center gap-1 shrink-0">
-                                    <button
-                                        type="button"
+                                    <Button
+                                        variant="plain"
                                         onClick={() => onEditAnnotation(bm)}
                                         className="px-2 py-1 rounded-md text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] cursor-pointer"
                                     >
                                         {t('common.edit')}
-                                    </button>
-                                    <button
-                                        type="button"
+                                    </Button>
+                                    <IconButton
+                                        iconOnly
+                                        icon={<IconTrash size={14} />}
                                         aria-label={t('common.delete')}
                                         onClick={() => {
                                             void removeAnnotationEntry(bm.id);
                                             pushToast(t('common.delete'), 'info');
                                         }}
                                         className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] cursor-pointer"
-                                    >
-                                        <IconTrash size={14} />
-                                    </button>
+                                    />
                                 </div>
                             </div>
                         ))}
@@ -664,21 +666,20 @@ export function ReaderDrawer({
                                         </span>
                                     </div>
                                     <div className="flex items-center gap-1 shrink-0">
-                                        <button
-                                            type="button"
+                                        <Button
+                                            variant="plain"
                                             onClick={() => onEditAnnotation(hl)}
                                             className="px-2 py-0.5 rounded-md text-xs text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] cursor-pointer"
                                         >
                                             {t('common.edit')}
-                                        </button>
-                                        <button
-                                            type="button"
+                                        </Button>
+                                        <IconButton
+                                            iconOnly
+                                            icon={<IconTrash size={13} />}
                                             aria-label={t('common.delete')}
                                             onClick={() => void removeAnnotationEntry(hl.id)}
                                             className="p-1 rounded-md text-[var(--text-muted)] hover:text-[var(--danger)] cursor-pointer"
-                                        >
-                                            <IconTrash size={13} />
-                                        </button>
+                                        />
                                     </div>
                                 </div>
 

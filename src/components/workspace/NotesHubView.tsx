@@ -1,3 +1,4 @@
+import { Button as IconButton, Card, Input, Segmented, Textarea } from '@crackrammer/prism-design-react';
 import { useMemo, useState } from 'react';
 import { useI18n } from '../../i18n/index.ts';
 import { useStore } from '../../stores/createStore.ts';
@@ -18,7 +19,6 @@ import { Badge } from '../ui/Badge.tsx';
 import { Button } from '../ui/Button.tsx';
 import { ConfirmDialog } from '../ui/ConfirmDialog.tsx';
 import { IconBookmark, IconDownload, IconSearch, IconTrash } from '../ui/Icons.tsx';
-import { SegmentedControl } from '../ui/SegmentedControl.tsx';
 import { Select } from '../ui/Select.tsx';
 
 const COLORS: Array<{ key: HighlightColor; css: string }> = [
@@ -158,8 +158,8 @@ export function NotesHubView() {
 
             {/* Unified Kind Tabs: All / Bookmarks / Highlights */}
             <div data-testid="notes-kind-tabs">
-                <SegmentedControl<'all' | 'bookmark' | 'highlight'>
-                    ariaLabel={t('notes.title')}
+                <Segmented<'all' | 'bookmark' | 'highlight'>
+                    aria-label={t('notes.title')}
                     value={kindFilter}
                     onChange={next => {
                         setKindFilter(next);
@@ -180,14 +180,15 @@ export function NotesHubView() {
                 />
             </div>
 
-            <div className="flex flex-wrap items-center gap-2.5 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-3.5 shadow-[var(--shadow-card)]">
+            <Card className="flex flex-wrap items-center gap-2.5 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-3.5 shadow-[var(--shadow-card)]">
                 <div className="relative flex-1 min-w-[180px]">
                     <IconSearch
                         size={15}
                         className="absolute left-3 top-1/2 -translate-y-1/2 text-[var(--text-muted)]"
                     />
-                    <input
+                    <Input
                         type="search"
+                        nativeAppearance
                         value={query}
                         onChange={e => setQuery(e.target.value)}
                         placeholder={t('notes.searchPlaceholder')}
@@ -243,7 +244,7 @@ export function NotesHubView() {
                         ))}
                     </div>
                 ) : null}
-            </div>
+            </Card>
 
             {filtered.length === 0 ? (
                 <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-10 text-center text-sm text-[var(--text-secondary)]">
@@ -333,14 +334,13 @@ export function NotesHubView() {
                                         >
                                             {t('common.edit')}
                                         </Button>
-                                        <button
-                                            type="button"
+                                        <IconButton
+                                            iconOnly
+                                            icon={<IconTrash size={14} />}
                                             onClick={() => setDeleteTarget(ann)}
                                             aria-label={t('common.delete')}
                                             className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] cursor-pointer"
-                                        >
-                                            <IconTrash size={14} />
-                                        </button>
+                                        />
                                     </div>
                                 </div>
 
@@ -358,7 +358,7 @@ export function NotesHubView() {
 
                                 {isEditing ? (
                                     <div className="pl-2 flex flex-col gap-2">
-                                        <textarea
+                                        <Textarea
                                             rows={3}
                                             value={draftNote}
                                             onChange={e => setDraftNote(e.target.value)}

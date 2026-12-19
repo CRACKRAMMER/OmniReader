@@ -42,6 +42,7 @@ import {
     classNameForVerticalNumberKind,
     segmentVerticalNumbers,
 } from '../../utils/verticalTypography.ts';
+import { Button } from '../ui/Button.tsx';
 import {
     PaginatedViewport,
     type PaginatedPageInfo,
@@ -1125,22 +1126,22 @@ export const TxtRenderer = forwardRef<
                               }
                     }
                 >
-                    <button
-                        type="button"
+                    <Button
+                        variant="plain"
                         disabled={safeIndex === 0}
                         onClick={() => goToChapter(safeIndex - 1, 0)}
                         className="px-3.5 py-2 rounded-lg border border-[var(--border-subtle)] text-xs sm:text-sm disabled:opacity-35 cursor-pointer hover:bg-[var(--bg-elevated)] max-w-full truncate"
                     >
                         ← {prevChapterTitle}
-                    </button>
-                    <button
-                        type="button"
+                    </Button>
+                    <Button
+                        variant="plain"
                         disabled={safeIndex >= chapters.length - 1}
                         onClick={() => goToChapter(safeIndex + 1, 0)}
                         className="px-3.5 py-2 rounded-lg border border-[var(--border-subtle)] text-xs sm:text-sm disabled:opacity-35 cursor-pointer hover:bg-[var(--bg-elevated)] max-w-full truncate"
                     >
                         {nextChapterTitle} →
-                    </button>
+                    </Button>
                 </div>
             ) : null}
         </div>

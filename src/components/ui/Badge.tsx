@@ -1,3 +1,4 @@
+import { Tag } from '@crackrammer/prism-design-react';
 import type { ReactNode } from 'react';
 
 type Tone = 'neutral' | 'accent' | 'success' | 'danger';
@@ -19,10 +20,10 @@ export function Badge({
     };
 
     return (
-        <span
+        <Tag
             className={`inline-flex items-center gap-1 max-w-full rounded-full border px-2 py-0.5 text-[11px] font-medium leading-tight ${toneClass[tone]} ${className}`}
         >
             {children}
-        </span>
+        </Tag>
     );
 }

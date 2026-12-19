@@ -1,3 +1,4 @@
+import { Button as IconButton } from '@crackrammer/prism-design-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../../i18n/index.ts';
 import {
@@ -6,6 +7,7 @@ import {
     pickPreferredTtsVoice,
 } from '../../services/ttsService.ts';
 import type { BookPayload, TextScriptMode } from '../../types/index.ts';
+import { Button } from '../ui/Button.tsx';
 import {
     IconChevronLeft,
     IconChevronRight,
@@ -234,16 +236,15 @@ export function TtsControlBar({
                 <>
                     <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                         <IconVolume size={15} className="text-[var(--accent)] shrink-0" />
-                        <button
-                            type="button"
+                        <IconButton
+                            iconOnly
+                            icon={<IconChevronLeft size={14} />}
                             onClick={() => speakFrom(Math.max(0, segmentIdx - 1))}
                             aria-label={t('reader.prevPage')}
                             className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] cursor-pointer"
-                        >
-                            <IconChevronLeft size={14} />
-                        </button>
-                        <button
-                            type="button"
+                        />
+                        <Button
+                            variant="plain"
                             onClick={handleTogglePlay}
                             data-testid="tts-play-pause-btn"
                             aria-label={
@@ -263,24 +264,22 @@ export function TtsControlBar({
                                       ? t('reader.ttsResume')
                                       : t('reader.ttsPlay')}
                             </span>
-                        </button>
-                        <button
-                            type="button"
+                        </Button>
+                        <IconButton
+                            iconOnly
+                            icon={<IconStop size={13} />}
                             onClick={stopSpeech}
                             data-testid="tts-stop-btn"
                             aria-label={t('reader.ttsStop')}
                             className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] cursor-pointer"
-                        >
-                            <IconStop size={13} />
-                        </button>
-                        <button
-                            type="button"
+                        />
+                        <IconButton
+                            iconOnly
+                            icon={<IconChevronRight size={14} />}
                             onClick={() => speakFrom(Math.min(segments.length - 1, segmentIdx + 1))}
                             aria-label={t('reader.nextPage')}
                             className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] cursor-pointer"
-                        >
-                            <IconChevronRight size={14} />
-                        </button>
+                        />
                         <span className="text-[11px] font-mono text-[var(--text-muted)] ml-1 tabular-nums">
                             {t('reader.ttsProgress', {
                                 cur: Math.min(segments.length, segmentIdx + 1),
@@ -338,17 +337,16 @@ export function TtsControlBar({
                 </>
             )}
 
-            <button
-                type="button"
+            <IconButton
+                iconOnly
+                icon={<IconClose size={15} />}
                 onClick={() => {
                     stopSpeech();
                     onClose();
                 }}
                 aria-label={t('common.close')}
                 className="p-1.5 rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
-            >
-                <IconClose size={15} />
-            </button>
+            />
         </div>
     );
 }

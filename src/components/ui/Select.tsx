@@ -2,12 +2,14 @@ import {
     useCallback,
     useEffect,
     useId,
+    useLayoutEffect,
     useMemo,
     useRef,
     useState,
     type KeyboardEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { registerSelectDismiss } from './selectBack.ts';
 import { IconCheck, IconChevronDown, IconClose } from './Icons.tsx';
 
 export interface SelectOption<T extends string = string> {
@@ -112,6 +114,15 @@ export function Select<T extends string = string>({
         [options.length],
     );
 
+    const dismiss = useCallback((restoreFocus = true) => {
+        setOpen(false);
+        if (restoreFocus) triggerRef.current?.focus({ preventScroll: true });
+    }, []);
+
+    useLayoutEffect(() => {
+        if (open) return registerSelectDismiss(dismiss);
+    }, [open, dismiss]);
+
     useEffect(() => {
         if (!open) return;
         const onResize = () => updatePosition(false);
@@ -119,41 +130,24 @@ export function Select<T extends string = string>({
             if (e.target instanceof Node && panelRef.current?.contains(e.target)) return;
             updatePosition(true);
         };
-        const onPointerDown = (e: MouseEvent | TouchEvent) => {
-            const target = e.target as Node | null;
-            if (!target) return;
-            if (triggerRef.current?.contains(target) || panelRef.current?.contains(target)) {
-                return;
-            }
-            setOpen(false);
-        };
         const onGlobalKey = (e: globalThis.KeyboardEvent) => {
-            if (e.key === 'Escape') {
+            if (e.key === 'Tab') {
+                dismiss(false);
+            } else if (e.key === 'Escape') {
+                e.preventDefault();
                 e.stopPropagation();
-                setOpen(false);
-                triggerRef.current?.focus();
+                dismiss();
             }
-        };
-        const onAndroidBack = (e: Event) => {
-            if (e.defaultPrevented) return;
-            e.preventDefault();
-            setOpen(false);
         };
         window.addEventListener('resize', onResize);
         window.addEventListener('scroll', onScroll, true);
-        document.addEventListener('mousedown', onPointerDown);
-        document.addEventListener('touchstart', onPointerDown, { passive: true });
         window.addEventListener('keydown', onGlobalKey, true);
-        window.addEventListener('omnireader-back', onAndroidBack, true);
         return () => {
             window.removeEventListener('resize', onResize);
             window.removeEventListener('scroll', onScroll, true);
-            document.removeEventListener('mousedown', onPointerDown);
-            document.removeEventListener('touchstart', onPointerDown);
             window.removeEventListener('keydown', onGlobalKey, true);
-            window.removeEventListener('omnireader-back', onAndroidBack, true);
         };
-    }, [open, updatePosition]);
+    }, [open, updatePosition, dismiss]);
 
     const openMenu = () => {
         if (disabled || options.length === 0) return;
@@ -165,8 +159,7 @@ export function Select<T extends string = string>({
     const commitOption = (opt: SelectOption<T>) => {
         if (opt.disabled) return;
         onChange(opt.value);
-        setOpen(false);
-        triggerRef.current?.focus();
+        dismiss();
     };
 
     const moveActive = (delta: number) => {
@@ -245,13 +238,16 @@ export function Select<T extends string = string>({
 
             {open && typeof document !== 'undefined'
                 ? createPortal(
-                      coords.bottomSheet ? (
-                          <div
-                              className="fixed inset-0 z-[80] flex items-end bg-[var(--bg-overlay)] backdrop-blur-[1px]"
-                              onClick={e => {
-                                  if (e.target === e.currentTarget) setOpen(false);
-                              }}
-                          >
+                      <div
+                          className={`fixed inset-0 z-[80] ${coords.bottomSheet ? 'flex items-end bg-[var(--bg-overlay)] backdrop-blur-[1px]' : ''}`}
+                          onClick={e => {
+                              if (e.target === e.currentTarget) {
+                                  e.stopPropagation();
+                                  dismiss();
+                              }
+                          }}
+                      >
+                          {coords.bottomSheet ? (
                               <div
                                   ref={panelRef}
                                   id={listboxId}
@@ -266,7 +262,7 @@ export function Select<T extends string = string>({
                                       </span>
                                       <button
                                           type="button"
-                                          onClick={() => setOpen(false)}
+                                          onClick={() => dismiss()}
                                           aria-label="Close"
                                           className="p-1 rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] cursor-pointer"
                                       >
@@ -314,60 +310,60 @@ export function Select<T extends string = string>({
                                       })}
                                   </div>
                               </div>
-                          </div>
-                      ) : (
-                          <div
-                              ref={panelRef}
-                              id={listboxId}
-                              role="listbox"
-                              aria-label={ariaLabel}
-                              data-testid={testId ? `${testId}-listbox` : undefined}
-                              style={{
-                                  position: 'fixed',
-                                  left: coords.left,
-                                  top: coords.top,
-                                  width: coords.width,
-                                  maxHeight: coords.maxHeight,
-                              }}
-                              className="z-[80] overflow-y-auto rounded-xl bg-[var(--bg-surface)] border border-[var(--border-strong)] p-1.5 shadow-[var(--shadow-float)] flex flex-col gap-0.5"
-                          >
-                              {options.map((opt, idx) => {
-                                  const selected = opt.value === value;
-                                  const active = idx === activeIdx;
-                                  return (
-                                      <button
-                                          key={opt.value}
-                                          type="button"
-                                          role="option"
-                                          aria-selected={selected}
-                                          disabled={opt.disabled}
-                                          data-option-value={opt.value}
-                                          onClick={() => commitOption(opt)}
-                                          onMouseEnter={() => setActiveIdx(idx)}
-                                          className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-left text-xs sm:text-sm transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
-                                              selected
-                                                  ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
-                                                  : active
-                                                    ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
-                                                    : 'text-[var(--text-primary)] hover:bg-[var(--bg-elevated)]'
-                                          }`}
-                                      >
-                                          <div className="min-w-0 flex-1">
-                                              <div className="truncate">{opt.label}</div>
-                                              {opt.description ? (
-                                                  <div className="text-[11px] text-[var(--text-muted)] truncate mt-0.5">
-                                                      {opt.description}
-                                                  </div>
+                          ) : (
+                              <div
+                                  ref={panelRef}
+                                  id={listboxId}
+                                  role="listbox"
+                                  aria-label={ariaLabel}
+                                  data-testid={testId ? `${testId}-listbox` : undefined}
+                                  style={{
+                                      position: 'fixed',
+                                      left: coords.left,
+                                      top: coords.top,
+                                      width: coords.width,
+                                      maxHeight: coords.maxHeight,
+                                  }}
+                                  className="z-[80] overflow-y-auto rounded-xl bg-[var(--bg-surface)] border border-[var(--border-strong)] p-1.5 shadow-[var(--shadow-float)] flex flex-col gap-0.5"
+                              >
+                                  {options.map((opt, idx) => {
+                                      const selected = opt.value === value;
+                                      const active = idx === activeIdx;
+                                      return (
+                                          <button
+                                              key={opt.value}
+                                              type="button"
+                                              role="option"
+                                              aria-selected={selected}
+                                              disabled={opt.disabled}
+                                              data-option-value={opt.value}
+                                              onClick={() => commitOption(opt)}
+                                              onMouseEnter={() => setActiveIdx(idx)}
+                                              className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-left text-xs sm:text-sm transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                                                  selected
+                                                      ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
+                                                      : active
+                                                        ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
+                                                        : 'text-[var(--text-primary)] hover:bg-[var(--bg-elevated)]'
+                                              }`}
+                                          >
+                                              <div className="min-w-0 flex-1">
+                                                  <div className="truncate">{opt.label}</div>
+                                                  {opt.description ? (
+                                                      <div className="text-[11px] text-[var(--text-muted)] truncate mt-0.5">
+                                                          {opt.description}
+                                                      </div>
+                                                  ) : null}
+                                              </div>
+                                              {selected ? (
+                                                  <IconCheck size={14} className="shrink-0" />
                                               ) : null}
-                                          </div>
-                                          {selected ? (
-                                              <IconCheck size={14} className="shrink-0" />
-                                          ) : null}
-                                      </button>
-                                  );
-                              })}
-                          </div>
-                      ),
+                                          </button>
+                                      );
+                                  })}
+                              </div>
+                          )}
+                      </div>,
                       document.body,
                   )
                 : null}

@@ -1,3 +1,4 @@
+import { Button as IconButton } from '@crackrammer/prism-design-react';
 import { useEffect, type ReactNode } from 'react';
 import { IconClose } from './Icons.tsx';
 
@@ -48,14 +49,13 @@ export function Modal({
                     <h2 className="text-base font-semibold text-[var(--text-primary)] m-0 min-w-0 truncate">
                         {title}
                     </h2>
-                    <button
-                        type="button"
+                    <IconButton
+                        iconOnly
+                        icon={<IconClose size={18} />}
                         onClick={onClose}
                         aria-label="Close"
                         className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
-                    >
-                        <IconClose size={18} />
-                    </button>
+                    />
                 </div>
                 <div className="overflow-y-auto px-4 sm:px-5 py-4">{children}</div>
             </div>

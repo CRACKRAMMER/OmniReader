@@ -1,3 +1,4 @@
+import { Form, Textarea } from '@crackrammer/prism-design-react';
 import { useState, type FormEvent } from 'react';
 import { useI18n } from '../../i18n/index.ts';
 import type { AnnotationRecord, HighlightColor } from '../../types/index.ts';
@@ -86,7 +87,7 @@ function AnnotationModalBody({
             maxWidthClass="max-w-md"
             testId="annotation-modal"
         >
-            <form onSubmit={e => void handleSubmit(e)} className="flex flex-col gap-4">
+            <Form onSubmit={e => void handleSubmit(e)} className="flex flex-col gap-4">
                 {quote ? (
                     <blockquote
                         className="pl-3 border-l-3 text-sm text-[var(--text-primary)] leading-relaxed m-0 max-h-32 overflow-y-auto"
@@ -118,7 +119,7 @@ function AnnotationModalBody({
                     </div>
                 ) : null}
 
-                <textarea
+                <Textarea
                     rows={4}
                     autoFocus
                     value={note}
@@ -165,7 +166,7 @@ function AnnotationModalBody({
                         </Button>
                     </div>
                 </div>
-            </form>
+            </Form>
         </Modal>
     );
 }

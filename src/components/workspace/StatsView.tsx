@@ -1,3 +1,4 @@
+import { Card } from '@crackrammer/prism-design-react';
 import { useEffect } from 'react';
 import { useI18n } from '../../i18n/index.ts';
 import { useStore } from '../../stores/createStore.ts';
@@ -25,25 +26,25 @@ export function StatsView({ onOpenBook }: { onOpenBook: (bookId: string) => void
             </div>
 
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
-                <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-4 shadow-[var(--shadow-card)]">
+                <Card className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-4 shadow-[var(--shadow-card)]">
                     <div className="text-xs text-[var(--text-muted)]">{t('stats.today')}</div>
                     <div className="mt-1.5 text-2xl font-bold text-[var(--text-primary)]">
                         {formatDurationCompact(stats.todaySec)}
                     </div>
-                </div>
-                <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-4 shadow-[var(--shadow-card)]">
+                </Card>
+                <Card className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-4 shadow-[var(--shadow-card)]">
                     <div className="text-xs text-[var(--text-muted)]">{t('stats.total')}</div>
                     <div className="mt-1.5 text-2xl font-bold text-[var(--text-primary)]">
                         {formatDurationCompact(stats.totalSec)}
                     </div>
-                </div>
-                <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-4 shadow-[var(--shadow-card)]">
+                </Card>
+                <Card className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-4 shadow-[var(--shadow-card)]">
                     <div className="text-xs text-[var(--text-muted)]">{t('stats.streak')}</div>
                     <div className="mt-1.5 text-2xl font-bold text-[var(--accent)]">
                         {t('stats.daysUnit', { n: stats.streakDays })}
                     </div>
-                </div>
-                <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-4 shadow-[var(--shadow-card)]">
+                </Card>
+                <Card className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-4 shadow-[var(--shadow-card)]">
                     <div className="text-xs text-[var(--text-muted)]">{t('stats.finished')}</div>
                     <div className="mt-1.5 text-2xl font-bold text-[var(--text-primary)]">
                         {stats.statusCounts.finished}
@@ -54,7 +55,7 @@ export function StatsView({ onOpenBook }: { onOpenBook: (bookId: string) => void
                             reading: stats.statusCounts.reading,
                         })}
                     </div>
-                </div>
+                </Card>
             </div>
 
             <section className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-5 shadow-[var(--shadow-card)]">

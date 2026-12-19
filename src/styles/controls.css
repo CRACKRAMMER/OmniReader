@@ -1,0 +1,98 @@
+@layer pd.override {
+    .or-controls {
+        display: contents;
+        font: inherit;
+        color: inherit;
+        accent-color: inherit;
+        --pd-canvas: var(--bg-canvas);
+        --pd-surface: var(--bg-surface);
+        --pd-text: var(--text-primary);
+        --pd-muted: var(--text-secondary);
+        --pd-border: var(--border-subtle);
+        --pd-accent: var(--accent);
+        --pd-on-accent: var(--accent-fg);
+    }
+
+    /* Match the platform focus ring used by the rest of the workspace. */
+    .or-controls :is([data-or-button], [role="radio"]):focus-visible {
+        outline: revert;
+        outline-offset: revert;
+    }
+
+    .or-controls [data-or-button] {
+        @apply shrink-0 text-center transition-colors cursor-pointer disabled:opacity-45 disabled:pointer-events-none;
+        overflow-wrap: inherit;
+        filter: none;
+    }
+
+    .or-controls [data-or-button][data-size="small"] {
+        @apply min-h-8 px-3 py-1.5 text-xs gap-1.5 leading-snug;
+    }
+
+    .or-controls [data-or-button][data-size="medium"] {
+        @apply min-h-9 px-3.5 py-2 text-sm gap-2 leading-snug;
+    }
+
+    .or-controls [data-or-button][data-color="primary"] {
+        @apply shadow-sm hover:bg-[var(--accent-hover)];
+    }
+
+    .or-controls [data-or-button][data-variant="outlined"] {
+        @apply hover:bg-[var(--bg-elevated)];
+    }
+
+    .or-controls [data-or-button][data-variant="text"] {
+        @apply text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)];
+    }
+
+    .or-controls [data-or-button][data-color="danger"] {
+        @apply bg-[var(--danger-soft)] text-[var(--danger)] hover:brightness-95;
+    }
+
+    .or-controls [data-slot="segmented"] {
+        @apply flex-nowrap items-stretch gap-0.5 rounded-xl bg-[var(--bg-elevated)] p-1;
+    }
+
+    .or-controls [data-slot="segmented"] [role="radio"] {
+        @apply block flex-1 min-w-0 min-h-0 px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-medium leading-tight text-center transition-all cursor-pointer;
+        overflow-wrap: break-word;
+    }
+
+    .or-controls [data-slot="segmented"] [aria-checked="true"] {
+        @apply bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs;
+    }
+
+    .or-controls [data-slot="segmented"] [aria-checked="false"] {
+        @apply text-[var(--text-secondary)] hover:text-[var(--text-primary)];
+    }
+}
+
+/* Keep native field rendering and the app's per-action geometry. Revert only
+   Prism's component layer, retaining Tailwind preflight and caller utilities. */
+@layer pd.component {
+    .or-controls :is([data-slot="button"], [data-slot="segmented"] button) {
+        appearance: revert-layer;
+    }
+
+    .or-controls [data-slot="segmented"] button {
+        border: 0 solid;
+    }
+
+    .or-controls :is(
+        [data-slot="input"]:not([type="search"]),
+        [data-slot="textarea"],
+        [data-slot="button"]:not([data-or-button])
+    ):is(:enabled, :disabled),
+    .or-controls [data-slot="input"]::placeholder,
+    .or-controls [data-slot="textarea"]::placeholder {
+        all: revert-layer;
+    }
+
+    .or-controls :is([data-slot="tag"], [data-slot="card"]) {
+        overflow-wrap: inherit;
+    }
+
+    .or-controls [data-slot="form"] > * {
+        min-width: revert-layer;
+    }
+}

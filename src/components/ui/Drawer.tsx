@@ -1,3 +1,4 @@
+import { Button as IconButton } from '@crackrammer/prism-design-react';
 import { useEffect, useRef, useState, type ReactNode, type TouchEvent } from 'react';
 import { IconClose } from './Icons.tsx';
 
@@ -236,15 +237,14 @@ export function Drawer({
                             </div>
                         ) : null}
                     </div>
-                    <button
-                        type="button"
+                    <IconButton
+                        iconOnly
+                        icon={<IconClose size={18} />}
                         onClick={onClose}
                         aria-label="Close drawer"
                         data-testid="drawer-close-btn"
                         className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
-                    >
-                        <IconClose size={18} />
-                    </button>
+                    />
                 </div>
                 {pinnedTop ? (
                     <div

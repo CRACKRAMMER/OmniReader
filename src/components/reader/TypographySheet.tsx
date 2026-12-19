@@ -1,3 +1,4 @@
+import { Button as IconButton, Checkbox, Segmented, Slider, Textarea } from '@crackrammer/prism-design-react';
 import { useEffect, useRef, useState } from 'react';
 import { useI18n, type I18nKey } from '../../i18n/index.ts';
 import { isAndroidRuntime } from '../../providers/runtime.ts';
@@ -27,7 +28,6 @@ import { Button } from '../ui/Button.tsx';
 import { Drawer } from '../ui/Drawer.tsx';
 import { IconChevronDown, IconImage, IconTrash } from '../ui/Icons.tsx';
 import { RgbColorWheel } from '../ui/RgbColorWheel.tsx';
-import { SegmentedControl } from '../ui/SegmentedControl.tsx';
 import { Select } from '../ui/Select.tsx';
 import { ReaderDisplaySettingsPanel } from './ReaderDisplaySettingsPanel.tsx';
 import { ReaderToolbarCustomizer } from './ToolbarCustomizerModal.tsx';
@@ -240,8 +240,8 @@ export function TypographySheet() {
         >
             <div className="flex flex-col gap-4">
                 {/* 4-Tab Section Switcher */}
-                <SegmentedControl<ReaderSettingsTab>
-                    ariaLabel={t('reader.settingsTitle')}
+                <Segmented<ReaderSettingsTab>
+                    aria-label={t('reader.settingsTitle')}
                     value={settingsTab}
                     onChange={setReaderSettingsTab}
                     className="w-full"
@@ -260,7 +260,7 @@ export function TypographySheet() {
                             <span className="text-xs font-medium text-[var(--text-secondary)]">
                                 {t('typo.mode')}
                             </span>
-                            <SegmentedControl<'paginated' | 'scroll'>
+                            <Segmented<'paginated' | 'scroll'>
                                 options={[
                                     { value: 'paginated', label: t('typo.modePaginated') },
                                     { value: 'scroll', label: t('typo.modeScroll') },
@@ -274,7 +274,7 @@ export function TypographySheet() {
                                                 : lastPaginatedModeRef.current,
                                     })
                                 }
-                                ariaLabel={t('typo.mode')}
+                                aria-label={t('typo.mode')}
                                 className="w-full"
                             />
 
@@ -288,8 +288,9 @@ export function TypographySheet() {
                                             {t('typo.wideDoubleColHint')}
                                         </div>
                                     </div>
-                                    <input
-                                        type="checkbox"
+                                    <Checkbox
+                                        nativeAppearance
+                                        wrapLabel={false}
                                         checked={preferences.paginationMode === 'paginated-double'}
                                         data-testid="toggle-wide-double-column"
                                         onChange={e =>
@@ -312,8 +313,9 @@ export function TypographySheet() {
                                             {t('reader.infiniteScrollHint')}
                                         </div>
                                     </div>
-                                    <input
-                                        type="checkbox"
+                                    <Checkbox
+                                        nativeAppearance
+                                        wrapLabel={false}
                                         checked={preferences.infiniteScroll ?? true}
                                         data-testid="toggle-infinite-scroll"
                                         onChange={e =>
@@ -336,13 +338,13 @@ export function TypographySheet() {
                                 <span className="text-xs font-medium text-[var(--text-secondary)]">
                                     {t('typo.animation')}
                                 </span>
-                                <SegmentedControl<PageTurnAnimation>
+                                <Segmented<PageTurnAnimation>
                                     options={animOptions}
                                     value={preferences.pageTurnAnimation ?? 'slide'}
                                     onChange={pageTurnAnimation =>
                                         void updateReaderPreferences({ pageTurnAnimation })
                                     }
-                                    ariaLabel={t('typo.animation')}
+                                    aria-label={t('typo.animation')}
                                     className="w-full"
                                 />
                             </section>
@@ -356,13 +358,13 @@ export function TypographySheet() {
                             <span className="text-xs font-medium text-[var(--text-secondary)]">
                                 {t('typo.direction')}
                             </span>
-                            <SegmentedControl<WritingDirection>
+                            <Segmented<WritingDirection>
                                 options={directionOptions}
                                 value={preferences.writingDirection ?? 'horizontal'}
                                 onChange={writingDirection =>
                                     void updateReaderPreferences({ writingDirection })
                                 }
-                                ariaLabel={t('typo.direction')}
+                                aria-label={t('typo.direction')}
                                 className="w-full"
                             />
                         </section>
@@ -375,13 +377,13 @@ export function TypographySheet() {
                             <span className="text-xs font-medium text-[var(--text-secondary)]">
                                 {t('typo.script')}
                             </span>
-                            <SegmentedControl<TextScriptMode>
+                            <Segmented<TextScriptMode>
                                 options={scriptOptions}
                                 value={preferences.textScript ?? 'zh-Hans'}
                                 onChange={textScript =>
                                     void updateReaderPreferences({ textScript })
                                 }
-                                ariaLabel={t('typo.script')}
+                                aria-label={t('typo.script')}
                                 className="w-full"
                             />
                         </section>
@@ -423,8 +425,8 @@ export function TypographySheet() {
                                 <div className="flex items-center justify-between text-[var(--text-secondary)]">
                                     <span>{t('typo.fontSize')}</span>
                                     <div className="flex items-center gap-1.5">
-                                        <button
-                                            type="button"
+                                        <Button
+                                            variant="plain"
                                             aria-label="Decrease font size"
                                             onClick={() =>
                                                 void updateReaderPreferences({
@@ -437,12 +439,12 @@ export function TypographySheet() {
                                             className="px-2 py-0.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-primary)] hover:border-[var(--border-strong)] cursor-pointer font-medium"
                                         >
                                             A-
-                                        </button>
+                                        </Button>
                                         <span className="font-mono w-10 text-center tabular-nums">
                                             {preferences.fontSize}px
                                         </span>
-                                        <button
-                                            type="button"
+                                        <Button
+                                            variant="plain"
                                             aria-label="Increase font size"
                                             onClick={() =>
                                                 void updateReaderPreferences({
@@ -455,11 +457,11 @@ export function TypographySheet() {
                                             className="px-2 py-0.5 rounded-md bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--text-primary)] hover:border-[var(--border-strong)] cursor-pointer font-medium"
                                         >
                                             A+
-                                        </button>
+                                        </Button>
                                     </div>
                                 </div>
-                                <input
-                                    type="range"
+                                <Slider
+                                    nativeAppearance
                                     min={12}
                                     max={36}
                                     step={1}
@@ -495,8 +497,8 @@ export function TypographySheet() {
                                         {preferences.lineHeight.toFixed(2)}
                                     </span>
                                 </div>
-                                <SegmentedControl<string>
-                                    ariaLabel={t('typo.lineHeight')}
+                                <Segmented<string>
+                                    aria-label={t('typo.lineHeight')}
                                     value={currentLineHeightPreset}
                                     onChange={id => {
                                         const hit = LINE_HEIGHT_PRESETS.find(p => p.id === id);
@@ -526,8 +528,8 @@ export function TypographySheet() {
                                         {preferences.paragraphSpacing}px
                                     </span>
                                 </div>
-                                <SegmentedControl<string>
-                                    ariaLabel={t('typo.paragraphSpacing')}
+                                <Segmented<string>
+                                    aria-label={t('typo.paragraphSpacing')}
                                     value={currentParagraphPreset}
                                     onChange={id => {
                                         const hit = PARAGRAPH_SPACING_PRESETS.find(
@@ -558,8 +560,8 @@ export function TypographySheet() {
                                             : `${effMarginL} / ${effMarginR}px`}
                                     </span>
                                 </div>
-                                <SegmentedControl<string>
-                                    ariaLabel={t('typo.margin')}
+                                <Segmented<string>
+                                    aria-label={t('typo.margin')}
                                     value={currentMarginPreset}
                                     onChange={id => {
                                         const hit = MARGIN_PRESETS.find(p => p.id === id);
@@ -583,8 +585,8 @@ export function TypographySheet() {
 
                         {/* Collapsible Advanced Typography Fine-Tuning Drawer */}
                         <section className="flex flex-col rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-subtle)] overflow-hidden">
-                            <button
-                                type="button"
+                            <Button
+                                variant="plain"
                                 aria-expanded={advancedOpen}
                                 data-testid="typo-advanced-toggle"
                                 onClick={() => setAdvancedOpen(v => !v)}
@@ -604,7 +606,7 @@ export function TypographySheet() {
                                         advancedOpen ? 'rotate-180' : ''
                                     }`}
                                 />
-                            </button>
+                            </Button>
 
                             {advancedOpen ? (
                                 <div
@@ -618,8 +620,8 @@ export function TypographySheet() {
                                                 {preferences.lineHeight.toFixed(2)}
                                             </span>
                                         </div>
-                                        <input
-                                            type="range"
+                                        <Slider
+                                            nativeAppearance
                                             min={1.2}
                                             max={2.6}
                                             step={0.05}
@@ -641,8 +643,8 @@ export function TypographySheet() {
                                                 {preferences.paragraphSpacing}px
                                             </span>
                                         </div>
-                                        <input
-                                            type="range"
+                                        <Slider
+                                            nativeAppearance
                                             min={0}
                                             max={48}
                                             step={2}
@@ -664,8 +666,8 @@ export function TypographySheet() {
                                                 {preferences.fontWeight ?? 400}
                                             </span>
                                         </div>
-                                        <input
-                                            type="range"
+                                        <Slider
+                                            nativeAppearance
                                             min={300}
                                             max={700}
                                             step={100}
@@ -687,8 +689,8 @@ export function TypographySheet() {
                                                 {Math.round((preferences.fontScaleX ?? 1) * 100)}%
                                             </span>
                                         </div>
-                                        <input
-                                            type="range"
+                                        <Slider
+                                            nativeAppearance
                                             min={0.85}
                                             max={1.2}
                                             step={0.05}
@@ -710,8 +712,8 @@ export function TypographySheet() {
                                                 {(preferences.letterSpacing ?? 0).toFixed(2)}em
                                             </span>
                                         </div>
-                                        <input
-                                            type="range"
+                                        <Slider
+                                            nativeAppearance
                                             min={-0.05}
                                             max={0.3}
                                             step={0.01}
@@ -733,8 +735,8 @@ export function TypographySheet() {
                                                 {preferences.textIndent}em
                                             </span>
                                         </div>
-                                        <input
-                                            type="range"
+                                        <Slider
+                                            nativeAppearance
                                             min={0}
                                             max={4}
                                             step={0.5}
@@ -756,8 +758,9 @@ export function TypographySheet() {
                                                 {t('typo.marginsTitle')}
                                             </span>
                                             <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)] cursor-pointer">
-                                                <input
-                                                    type="checkbox"
+                                                <Checkbox
+                                                    nativeAppearance
+                                                    wrapLabel={false}
                                                     checked={lockHorizontalMargins}
                                                     onChange={e =>
                                                         setLockHorizontalMargins(e.target.checked)
@@ -776,8 +779,8 @@ export function TypographySheet() {
                                                         {preferences.marginTop ?? 20}px
                                                     </span>
                                                 </div>
-                                                <input
-                                                    type="range"
+                                                <Slider
+                                                    nativeAppearance
                                                     min={4}
                                                     max={80}
                                                     step={4}
@@ -799,8 +802,8 @@ export function TypographySheet() {
                                                         {preferences.marginBottom ?? 24}px
                                                     </span>
                                                 </div>
-                                                <input
-                                                    type="range"
+                                                <Slider
+                                                    nativeAppearance
                                                     min={4}
                                                     max={80}
                                                     step={4}
@@ -826,8 +829,8 @@ export function TypographySheet() {
                                                         {effMarginL}px
                                                     </span>
                                                 </div>
-                                                <input
-                                                    type="range"
+                                                <Slider
+                                                    nativeAppearance
                                                     min={8}
                                                     max={96}
                                                     step={4}
@@ -856,8 +859,8 @@ export function TypographySheet() {
                                                         {effMarginR}px
                                                     </span>
                                                 </div>
-                                                <input
-                                                    type="range"
+                                                <Slider
+                                                    nativeAppearance
                                                     min={8}
                                                     max={96}
                                                     step={4}
@@ -921,16 +924,15 @@ export function TypographySheet() {
                                                         <span className="truncate text-[var(--text-primary)]">
                                                             {f.name}
                                                         </span>
-                                                        <button
-                                                            type="button"
+                                                        <IconButton
+                                                            iconOnly
+                                                            icon={<IconTrash size={13} />}
                                                             aria-label={t('common.delete')}
                                                             onClick={() =>
                                                                 void removeCustomFont(f.id)
                                                             }
                                                             className="p-1 text-[var(--text-muted)] hover:text-[var(--danger)] cursor-pointer"
-                                                        >
-                                                            <IconTrash size={13} />
-                                                        </button>
+                                                        />
                                                     </div>
                                                 ))}
                                             </div>
@@ -942,7 +944,7 @@ export function TypographySheet() {
                                         <span className="text-xs font-medium text-[var(--text-secondary)]">
                                             {t('typo.customCss')}
                                         </span>
-                                        <textarea
+                                        <Textarea
                                             rows={3}
                                             value={preferences.customCss}
                                             onChange={e =>
@@ -971,8 +973,8 @@ export function TypographySheet() {
                                 </span>
                             </div>
                             <div data-testid="color-mode-switcher">
-                                <SegmentedControl<'preset' | 'custom'>
-                                    ariaLabel={t('typo.theme')}
+                                <Segmented<'preset' | 'custom'>
+                                    aria-label={t('typo.theme')}
                                     value={preferences.useCustomColors ? 'custom' : 'preset'}
                                     onChange={mode => {
                                         if (mode === 'preset') {
@@ -1060,8 +1062,8 @@ export function TypographySheet() {
                                                 </div>
 
                                                 <div data-testid="custom-color-target">
-                                                    <SegmentedControl<'bg' | 'text'>
-                                                        ariaLabel={t('typo.customColors')}
+                                                    <Segmented<'bg' | 'text'>
+                                                        aria-label={t('typo.customColors')}
                                                         value={customColorTarget}
                                                         onChange={setCustomColorTarget}
                                                         className="w-full"
@@ -1114,8 +1116,9 @@ export function TypographySheet() {
                                 <span className="text-xs font-semibold text-[var(--text-primary)]">
                                     {t('typo.eyeCareTitle')}
                                 </span>
-                                <input
-                                    type="checkbox"
+                                <Checkbox
+                                    nativeAppearance
+                                    wrapLabel={false}
                                     checked={preferences.eyeCareEnabled}
                                     data-testid="toggle-eye-care"
                                     onChange={e =>
@@ -1134,8 +1137,8 @@ export function TypographySheet() {
                                             {Math.round(preferences.eyeCareIntensity * 100)}%
                                         </span>
                                     </div>
-                                    <input
-                                        type="range"
+                                    <Slider
+                                        nativeAppearance
                                         min={0.1}
                                         max={0.65}
                                         step={0.02}
@@ -1219,8 +1222,8 @@ export function TypographySheet() {
                                                 {preferences.backgroundImage.blurPx}px
                                             </span>
                                         </div>
-                                        <input
-                                            type="range"
+                                        <Slider
+                                            nativeAppearance
                                             min={0}
                                             max={24}
                                             step={1}
@@ -1249,8 +1252,8 @@ export function TypographySheet() {
                                                 %
                                             </span>
                                         </div>
-                                        <input
-                                            type="range"
+                                        <Slider
+                                            nativeAppearance
                                             min={0.08}
                                             max={1}
                                             step={0.02}
@@ -1283,8 +1286,9 @@ export function TypographySheet() {
                                 <span className="text-xs font-semibold text-[var(--text-primary)]">
                                     {t('reader.followSystemBrightness')}
                                 </span>
-                                <input
-                                    type="checkbox"
+                                <Checkbox
+                                    nativeAppearance
+                                    wrapLabel={false}
                                     checked={preferences.followSystemBrightness}
                                     data-testid="toggle-follow-brightness"
                                     onChange={e =>
@@ -1303,8 +1307,8 @@ export function TypographySheet() {
                                             {Math.round(preferences.brightness * 100)}%
                                         </span>
                                     </div>
-                                    <input
-                                        type="range"
+                                    <Slider
+                                        nativeAppearance
                                         min={0.15}
                                         max={1}
                                         step={0.05}
@@ -1330,8 +1334,9 @@ export function TypographySheet() {
                                         {t('reader.showSystemStatusBarHint')}
                                     </div>
                                 </div>
-                                <input
-                                    type="checkbox"
+                                <Checkbox
+                                    nativeAppearance
+                                    wrapLabel={false}
                                     checked={preferences.showSystemStatusBar}
                                     data-testid="toggle-system-status-bar"
                                     onChange={e =>
@@ -1352,8 +1357,9 @@ export function TypographySheet() {
                                         {t('reader.volumeKeyHint')}
                                     </div>
                                 </div>
-                                <input
-                                    type="checkbox"
+                                <Checkbox
+                                    nativeAppearance
+                                    wrapLabel={false}
                                     checked={preferences.volumeKeyPaging}
                                     data-testid="toggle-volume-key-paging"
                                     onChange={e =>

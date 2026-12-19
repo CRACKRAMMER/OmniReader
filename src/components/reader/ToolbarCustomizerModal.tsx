@@ -1,3 +1,4 @@
+import { Button as IconButton, Checkbox } from '@crackrammer/prism-design-react';
 import { useI18n, type I18nKey } from '../../i18n/index.ts';
 import type { ReaderToolActionId, ReaderToolbarPrefs } from '../../types/index.ts';
 import {
@@ -71,8 +72,9 @@ export function ReaderToolbarCustomizer({
                                 ) : null}
                             </div>
                             <div className="flex items-center gap-1 shrink-0">
-                                <button
-                                    type="button"
+                                <IconButton
+                                    iconOnly
+                                    icon={<IconArrowUp size={13} />}
                                     disabled={idx === 0}
                                     aria-label="Move up"
                                     data-testid={`toolbar-up-${action}`}
@@ -80,11 +82,10 @@ export function ReaderToolbarCustomizer({
                                         onChange(reorderToolbarItem(safeConfig, zone, action, -1))
                                     }
                                     className="p-1 rounded text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] disabled:opacity-30 cursor-pointer"
-                                >
-                                    <IconArrowUp size={13} />
-                                </button>
-                                <button
-                                    type="button"
+                                />
+                                <IconButton
+                                    iconOnly
+                                    icon={<IconArrowDown size={13} />}
                                     disabled={idx === items.length - 1}
                                     aria-label="Move down"
                                     data-testid={`toolbar-down-${action}`}
@@ -92,11 +93,9 @@ export function ReaderToolbarCustomizer({
                                         onChange(reorderToolbarItem(safeConfig, zone, action, 1))
                                     }
                                     className="p-1 rounded text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] disabled:opacity-30 cursor-pointer"
-                                >
-                                    <IconArrowDown size={13} />
-                                </button>
-                                <button
-                                    type="button"
+                                />
+                                <Button
+                                    variant="plain"
                                     data-testid={`toolbar-move-${action}`}
                                     onClick={() =>
                                         onChange(
@@ -112,10 +111,10 @@ export function ReaderToolbarCustomizer({
                                     {zone === 'top'
                                         ? t('reader.toolbarMoveBottom')
                                         : t('reader.toolbarMoveTop')}
-                                </button>
+                                </Button>
                                 {!isMandatory ? (
-                                    <button
-                                        type="button"
+                                    <Button
+                                        variant="plain"
                                         data-testid={`toolbar-hide-${action}`}
                                         onClick={() =>
                                             onChange(
@@ -129,7 +128,7 @@ export function ReaderToolbarCustomizer({
                                         className="px-1.5 py-0.5 rounded text-[11px] text-[var(--text-muted)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] cursor-pointer"
                                     >
                                         {t('reader.toolbarHide')}
-                                    </button>
+                                    </Button>
                                 ) : null}
                             </div>
                         </div>
@@ -170,8 +169,9 @@ export function ReaderToolbarCustomizer({
                         {t('reader.toolbarProgressBarHint')}
                     </div>
                 </div>
-                <input
-                    type="checkbox"
+                <Checkbox
+                    nativeAppearance
+                    wrapLabel={false}
                     checked={safeConfig.showProgressBar !== false}
                     data-testid="toggle-toolbar-progress-bar"
                     onChange={e =>
@@ -209,8 +209,8 @@ export function ReaderToolbarCustomizer({
                                 {t(ACTION_LABELS[action])}
                             </span>
                             <div className="flex items-center gap-1.5 shrink-0">
-                                <button
-                                    type="button"
+                                <Button
+                                    variant="plain"
                                     data-testid={`toolbar-add-top-${action}`}
                                     onClick={() =>
                                         onChange(setToolbarActionPlacement(safeConfig, action, 'top'))
@@ -218,9 +218,9 @@ export function ReaderToolbarCustomizer({
                                     className="px-2 py-0.5 rounded text-[11px] bg-[var(--accent-soft)] text-[var(--accent)] cursor-pointer"
                                 >
                                     + {t('reader.toolbarMoveTop')}
-                                </button>
-                                <button
-                                    type="button"
+                                </Button>
+                                <Button
+                                    variant="plain"
                                     data-testid={`toolbar-add-bottom-${action}`}
                                     onClick={() =>
                                         onChange(
@@ -230,7 +230,7 @@ export function ReaderToolbarCustomizer({
                                     className="px-2 py-0.5 rounded text-[11px] bg-[var(--accent-soft)] text-[var(--accent)] cursor-pointer"
                                 >
                                     + {t('reader.toolbarMoveBottom')}
-                                </button>
+                                </Button>
                             </div>
                         </div>
                     ))

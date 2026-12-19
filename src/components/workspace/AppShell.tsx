@@ -1,3 +1,4 @@
+import { Button as IconButton, Form, Input } from '@crackrammer/prism-design-react';
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
 import { useI18n } from '../../i18n/index.ts';
 import { isAndroidRuntime, isTauriRuntime } from '../../providers/runtime.ts';
@@ -310,15 +311,14 @@ export function AppShell({
                                 </div>
                             </div>
                         </div>
-                        <button
-                            type="button"
+                        <IconButton
+                            iconOnly
+                            icon={<IconSunMoon size={16} />}
                             onClick={cycleTheme}
                             aria-label={t('typo.theme')}
                             data-testid="theme-cycle-btn"
                             className="p-2 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] cursor-pointer shrink-0"
-                        >
-                            <IconSunMoon size={16} />
-                        </button>
+                        />
                     </div>
 
                     <Button
@@ -359,14 +359,13 @@ export function AppShell({
                             <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
                                 {t('nav.collections')}
                             </span>
-                            <button
-                                type="button"
+                            <IconButton
+                                iconOnly
+                                icon={<IconPlus size={13} />}
                                 onClick={() => onOpenCollectionModal(null)}
                                 aria-label={t('shelf.newCollection')}
                                 className="p-1 rounded text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] cursor-pointer"
-                            >
-                                <IconPlus size={13} />
-                            </button>
+                            />
                         </div>
 
                         {collections.map(col => (
@@ -395,13 +394,13 @@ export function AppShell({
                         <div className="rounded-xl bg-[var(--bg-elevated)] p-2.5 text-xs flex flex-col gap-1">
                             <div className="flex items-center justify-between font-medium">
                                 <span>{t('import.uploading')}</span>
-                                <button
-                                    type="button"
+                                <Button
+                                    variant="plain"
                                     onClick={clearFinishedUploads}
                                     className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                                 >
                                     {t('common.clear')}
-                                </button>
+                                </Button>
                             </div>
                             {uploadQueue.slice(-2).map(task => (
                                 <div key={task.id} className="truncate text-[11px] text-[var(--text-secondary)]">
@@ -411,8 +410,8 @@ export function AppShell({
                         </div>
                     ) : null}
 
-                    <button
-                        type="button"
+                    <Button
+                        variant="plain"
                         onClick={onOpenSettings}
                         data-testid="open-settings-btn"
                         className="flex items-center justify-between px-3 py-2 rounded-xl text-xs font-medium bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
@@ -429,7 +428,7 @@ export function AppShell({
                                 <Badge tone="success">ON</Badge>
                             ) : null}
                         </span>
-                    </button>
+                    </Button>
                 </div>
             </aside>
 
@@ -450,32 +449,29 @@ export function AppShell({
                     </div>
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
-                    <button
-                        type="button"
+                    <IconButton
+                        iconOnly
+                        icon={<IconPlus size={16} />}
                         onClick={() => setImportOpen(true)}
                         aria-label={t('nav.import')}
                         data-testid="mobile-import-btn"
                         className="p-2 rounded-lg bg-[var(--accent)] text-[var(--accent-fg)] cursor-pointer"
-                    >
-                        <IconPlus size={16} />
-                    </button>
-                    <button
-                        type="button"
+                    />
+                    <IconButton
+                        iconOnly
+                        icon={<IconSunMoon size={16} />}
                         onClick={cycleTheme}
                         aria-label={t('typo.theme')}
                         className="p-2 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] cursor-pointer"
-                    >
-                        <IconSunMoon size={16} />
-                    </button>
-                    <button
-                        type="button"
+                    />
+                    <IconButton
+                        iconOnly
+                        icon={<IconSettings size={16} />}
                         onClick={onOpenSettings}
                         aria-label={t('nav.settings')}
                         data-testid="mobile-settings-btn"
                         className="p-2 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] cursor-pointer"
-                    >
-                        <IconSettings size={16} />
-                    </button>
+                    />
                 </div>
             </header>
 
@@ -636,7 +632,7 @@ export function AppShell({
                         </p>
                     </div>
 
-                    <form
+                    <Form
                         onSubmit={e => void handleImportUrl(e)}
                         className="flex flex-col gap-2 pt-2 border-t border-[var(--border-subtle)]"
                     >
@@ -644,7 +640,7 @@ export function AppShell({
                             {t('import.urlLabel')}
                         </label>
                         <div className="flex flex-wrap sm:flex-nowrap gap-2">
-                            <input
+                            <Input
                                 type="url"
                                 value={urlInput}
                                 onChange={e => setUrlInput(e.target.value)}
@@ -665,7 +661,7 @@ export function AppShell({
                                 {t('import.urlSubmit')}
                             </Button>
                         </div>
-                    </form>
+                    </Form>
                 </div>
             </Modal>
         </div>

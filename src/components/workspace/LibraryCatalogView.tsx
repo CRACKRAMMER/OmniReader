@@ -1,3 +1,4 @@
+import { Button as IconButton, Card, Input } from '@crackrammer/prism-design-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../../i18n/index.ts';
 import { useStore } from '../../stores/createStore.ts';
@@ -324,7 +325,7 @@ export function LibraryCatalogView({
             </div>
 
             {/* Linked Source (Directory) & Sub-Library (Subdirectory) Dropdowns */}
-            <div
+            <Card
                 data-testid="library-directory-selectors"
                 className="grid grid-cols-2 gap-2.5 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-3 shadow-[var(--shadow-card)]"
             >
@@ -413,17 +414,18 @@ export function LibraryCatalogView({
                         ]}
                     />
                 </div>
-            </div>
+            </Card>
 
             {/* Filter Toolbar */}
-            <div className="flex flex-wrap items-center gap-2 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-3.5 shadow-[var(--shadow-card)]">
+            <Card className="flex flex-wrap items-center gap-2 rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-3.5 shadow-[var(--shadow-card)]">
                 <div className="relative flex-1 min-w-[180px] w-full sm:w-auto">
                     <IconSearch
                         size={15}
                         className="absolute left-3 top-1/2 -translate-y-1/2 text-[var(--text-muted)]"
                     />
-                    <input
+                    <Input
                         type="search"
+                        nativeAppearance
                         value={query}
                         onChange={e => setQuery(e.target.value)}
                         placeholder={t('shelf.searchPlaceholder')}
@@ -489,8 +491,9 @@ export function LibraryCatalogView({
                 />
 
                 <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-0.5">
-                    <button
-                        type="button"
+                    <IconButton
+                        iconOnly
+                        icon={<IconGrid size={15} />}
                         onClick={() => setViewMode('grid')}
                         aria-label="Grid view"
                         className={`p-1.5 rounded-md cursor-pointer ${
@@ -498,11 +501,10 @@ export function LibraryCatalogView({
                                 ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs'
                                 : 'text-[var(--text-muted)]'
                         }`}
-                    >
-                        <IconGrid size={15} />
-                    </button>
-                    <button
-                        type="button"
+                    />
+                    <IconButton
+                        iconOnly
+                        icon={<IconList size={15} />}
                         onClick={() => setViewMode('list')}
                         aria-label="List view"
                         className={`p-1.5 rounded-md cursor-pointer ${
@@ -510,11 +512,9 @@ export function LibraryCatalogView({
                                 ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-2xs'
                                 : 'text-[var(--text-muted)]'
                         }`}
-                    >
-                        <IconList size={15} />
-                    </button>
+                    />
                 </div>
-            </div>
+            </Card>
 
             {/* Catalog Items */}
             {filtered.length === 0 ? (
@@ -569,15 +569,15 @@ export function LibraryCatalogView({
                                             >
                                                 {book.title}
                                             </button>
-                                            <button
-                                                type="button"
+                                            <Button
+                                                variant="plain"
                                                 onClick={() => onOpenDetail(book)}
                                                 aria-label={t('detail.title')}
                                                 data-testid={`library-detail-${book.id}`}
                                                 className="px-1.5 py-0.5 rounded text-xs text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
                                             >
                                                 ···
-                                            </button>
+                                            </Button>
                                         </div>
                                         <div className="text-xs text-[var(--text-muted)] truncate">
                                             {book.author || book.filename}
@@ -644,7 +644,7 @@ export function LibraryCatalogView({
                                         variant="ghost"
                                         onClick={() => onOpenBook(book.id)}
                                         data-testid={`library-read-${book.id}`}
-                                        className="whitespace-nowrap px-2"
+                                        className="whitespace-nowrap"
                                     >
                                         <IconBookOpen size={13} />
                                         {t('library.readNow')}
@@ -655,7 +655,7 @@ export function LibraryCatalogView({
                     })}
                 </div>
             ) : (
-                <div className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] divide-y divide-[var(--border-subtle)] overflow-hidden shadow-[var(--shadow-card)]">
+                <Card className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] divide-y divide-[var(--border-subtle)] overflow-hidden shadow-[var(--shadow-card)]">
                     {visibleBooks.map(book => {
                         const dlPct = lib.downloadingIds[book.id];
                         const primaryRef = book.primaryRemoteRef;
@@ -714,7 +714,7 @@ export function LibraryCatalogView({
                             </div>
                         );
                     })}
-                </div>
+                </Card>
             )}
 
             {hasMore ? (

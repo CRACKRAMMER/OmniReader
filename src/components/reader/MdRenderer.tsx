@@ -472,19 +472,6 @@ export const MdRenderer = forwardRef<
                 chapterProgress: info.fraction,
                 isPaginated: true,
             });
-            const recent = recentHeadingJumpRef.current;
-            if (recent && Date.now() - recent.at < 450) {
-                onProgressChange({
-                    chapterIndex: 0,
-                    blockIndex: recent.blockIndex ?? info.blockIndex,
-                    charOffset: 0,
-                    blockProgress: info.fraction,
-                    percentage: info.fraction,
-                    chapterTitle: recent.title || 'Markdown',
-                    snippet: recent.anchor ? `#${recent.anchor}` : undefined,
-                });
-                return;
-            }
             // Transform-invariant heading lookup using info.blockIndex (immune to 260ms turn transition)
             let visible: { title?: string; snippet?: string; blockIndex?: number } = {};
             const root = proseRef.current;

@@ -384,14 +384,14 @@ export function DeskView({
                                                 {Math.round(book.progressPercentage * 100)}%
                                             </div>
                                         </div>
-                                        <button
-                                            type="button"
+                                        <Button
+                                            variant="plain"
                                             onClick={() => onOpenDetail(book)}
                                             aria-label={t('detail.title')}
                                             className="px-1 py-0.5 rounded text-[11px] text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
                                         >
                                             ···
-                                        </button>
+                                        </Button>
                                     </div>
                                 </div>
                             );

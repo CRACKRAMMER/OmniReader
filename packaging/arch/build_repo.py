@@ -342,7 +342,7 @@ def build_site(
     arch: str = 'x86_64',
     repo_name: str = 'crackrammer',
     pages_url: str = 'https://crackrammer.github.io/arch-repo',
-    version: str = '2.1.2',
+    version: str = '2.1.3',
     commit: str = '',
     gpg_key_id: str = '',
     gpg_fingerprint: str = '',
@@ -468,7 +468,7 @@ def main(argv: list[str] | None = None) -> int:
     p_site.add_argument('--arch', default='x86_64')
     p_site.add_argument('--repo-name', default='crackrammer')
     p_site.add_argument('--pages-url', default='https://crackrammer.github.io/arch-repo')
-    p_site.add_argument('--version', default='2.1.2')
+    p_site.add_argument('--version', default='2.1.3')
     p_site.add_argument('--commit', default='')
     p_site.add_argument('--gpg-key-id', default='')
     p_site.add_argument('--gpg-fingerprint', default='')
