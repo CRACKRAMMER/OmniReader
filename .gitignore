@@ -14,6 +14,7 @@ dist-ssr/
 *.local
 /releases/
 /.signing/
+AGENTS.md
 
 # Tauri / Rust build artifacts
 src-tauri/target/

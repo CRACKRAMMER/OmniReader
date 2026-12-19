@@ -13,7 +13,9 @@
 
   void setWebView(com.crackrammer.omnireader.RustWebView);
   java.lang.Class getAppClass(...);
+  int getId();
   java.lang.String getVersion();
+  int startActivity(...);
 }
 
 -keep class com.crackrammer.omnireader.Ipc {
@@ -28,6 +30,8 @@
   void loadUrlMainThread(...);
   void loadHTMLMainThread(...);
   void evalScript(...);
+  java.lang.String getCookies(java.lang.String);
+  void clearAllBrowsingData();
 }
 
 -keep class com.crackrammer.omnireader.RustWebChromeClient,com.crackrammer.omnireader.RustWebViewClient {
