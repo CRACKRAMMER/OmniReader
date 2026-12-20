@@ -379,14 +379,15 @@ export function ShelfView({
                                 type="button"
                                 onClick={() => setLibraryFilters({ collectionId: col.id })}
                                 data-testid={`shelf-col-chip-${col.id}`}
-                                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium transition-colors cursor-pointer ${
+                                title={col.name}
+                                className={`inline-flex max-w-full min-w-0 items-center gap-1.5 px-3 py-1 rounded-full text-xs font-medium transition-colors cursor-pointer ${
                                     active
                                         ? 'bg-[var(--accent)] text-[var(--accent-fg)]'
                                         : 'bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                                 }`}
                             >
-                                <IconFolder size={12} />
-                                {col.name}
+                                <IconFolder size={12} className="shrink-0" />
+                                <span className="truncate">{col.name}</span>
                             </button>
                         );
                     })}

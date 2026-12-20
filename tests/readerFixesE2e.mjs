@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import JSZip from 'jszip';
 import { chromium } from 'playwright';
+import { verifyWorkspaceLayers } from './workspaceLayers.mjs';
 
 function resolveChromiumExecutable() {
     if (process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH) {
@@ -393,6 +394,113 @@ async function verifyDelayedMarkdownToc(browser, url) {
     }
 }
 
+async function verifyPdfKeyboardControls(browser, url) {
+    const page = await browser.newPage({ serviceWorkers: 'block' });
+    const id = name => page.getByTestId(name);
+    const slider = id('reader-progress-scrubber');
+    const expectPage = async number => {
+        await id('pdf-zoom-bar').getByText(`${number} / 10`).waitFor();
+        assert.equal(await slider.inputValue(), String(number));
+    };
+    try {
+        await page.setContent('<style>article{break-after:page}</style>' +
+            Array.from({ length: 10 }, (_, i) => `<article>Example page ${i + 1}</article>`).join(''));
+        const pdf = await page.pdf();
+        await page.goto(url);
+        await importLocalFile(page, 'keyboard.pdf', 'application/pdf', pdf);
+        await id('nav-tab-shelf').click();
+        await id('shelf-view').getByText('keyboard').first().click();
+        const volumeDown = () => page.evaluate(() =>
+            window.dispatchEvent(new CustomEvent('omnireader-volume-key', { detail: 'down' })),
+        );
+        await expectPage(1);
+        await page.keyboard.press('Space');
+        await expectPage(2);
+        for (const [key, number] of [['ArrowLeft', 1], ['ArrowRight', 2], ['End', 10], ['ArrowLeft', 9], ['Home', 1]]) {
+            await slider.press(key);
+            await expectPage(number);
+            assert.equal(await id('reader-progress-pct').textContent(), `${number * 10}%`);
+        }
+
+        // A focused control keeps its native Space action instead of turning the page.
+        await id('reader-btn-toc').press('Space');
+        await id('reader-drawer').waitFor();
+        await volumeDown();
+        await page.keyboard.press('Escape');
+        await id('reader-drawer').waitFor({ state: 'hidden' });
+        await id('reader-btn-settings').press('Space');
+        await id('typography-sheet').waitFor();
+        await volumeDown();
+        await closeSettings(page);
+        await expectPage(1);
+        await id('reader-exit-btn').press('Space');
+        await id('reader-workspace').waitFor({ state: 'hidden' });
+    } finally {
+        await page.close();
+    }
+}
+
+async function verifyTtsContinuation(browser, url) {
+    const page = await browser.newPage({ serviceWorkers: 'block' });
+    const id = name => page.getByTestId(name);
+    const spoken = () => page.evaluate(() => window.spoken.map(utter => utter.text));
+    const finishChapter = () => page.evaluate(() => {
+        // Each fixture chapter has a heading followed by one paragraph.
+        window.spoken.at(-1).dispatchEvent(new Event('end'));
+        window.spoken.at(-1).dispatchEvent(new Event('end'));
+    });
+    try {
+        await page.clock.install({ time: new Date('2025-01-01T00:00:00Z') });
+        await page.addInitScript(() => {
+            window.spoken = [];
+            Object.defineProperty(window, 'speechSynthesis', {
+                value: {
+                    getVoices: () => [],
+                    cancel() {},
+                    speak(utter) { window.spoken.push(utter); },
+                },
+            });
+        });
+        await page.goto(url);
+        const txt = Array.from({ length: 5 }, (_, i) =>
+            `第${i + 1}章 连续长卷\n\n这一章有这一段简单的文字。`).join('\n\n');
+        await importLocalFile(page, 'listen.txt', 'text/plain', Buffer.from(txt));
+        await id('nav-tab-shelf').click();
+        await id('shelf-view').getByText('listen').first().click();
+        await id('txt-chapter-heading').first().waitFor();
+        await page.keyboard.press('r');
+        await id('tts-play-pause-btn').click();
+        await page.clock.pauseAt(new Date('2025-01-01T00:05:00Z'));
+        await finishChapter();
+        await page.clock.runFor(350);
+        assert.equal((await spoken()).length, 3);
+        assert.match((await spoken()).at(-1), /第2章/);
+        await id('tts-stop-btn').click();
+        await page.keyboard.press('Escape');
+        await id('tts-control-bar').waitFor({ state: 'hidden' });
+        await page.keyboard.press('r');
+        await id('tts-control-bar').waitFor();
+        await page.evaluate(() => window.dispatchEvent(
+            new CustomEvent('omnireader-volume-key', { detail: 'down' }),
+        ));
+        await page.clock.runFor(350);
+        assert.equal((await spoken()).length, 3, 'Reopening TTS must stay silent');
+        await id('reader-footer-next').click();
+        await page.clock.runFor(350);
+        assert.equal((await spoken()).length, 3, 'Manual navigation must stay silent');
+
+        await id('tts-play-pause-btn').click();
+        assert.match((await spoken()).at(-1), /第3章/);
+        await finishChapter();
+        await page.clock.runFor(50);
+        await id('tts-stop-btn').click();
+        await page.clock.runFor(350);
+        assert.equal((await spoken()).length, 5, 'Stop must cancel a scheduled continuation');
+    } finally {
+        await page.close();
+    }
+}
+
 async function run() {
     const spa = await startSpaServer();
     const browser = await chromium.launch({
@@ -402,6 +510,8 @@ async function run() {
     const errors = [];
 
     try {
+        await verifyPdfKeyboardControls(browser, spa.url);
+        await verifyTtsContinuation(browser, spa.url);
         await verifyDelayedMarkdownToc(browser, spa.url);
         const context = await browser.newContext({ viewport: { width: 1280, height: 820 } });
         const page = await context.newPage();
@@ -923,6 +1033,15 @@ async function run() {
             .getAttribute('data-update-status');
         assert.equal(updateStatus, 'update-available', 'Expected update-available banner for v9.9.9');
         await page.getByTestId('download-update-btn').waitFor();
+
+        const dialogs = await browser.newPage({
+            viewport: { width: 400, height: 700 },
+            serviceWorkers: 'block',
+        });
+        dialogs.on('pageerror', err => errors.push(err.message));
+        await dialogs.goto(spa.url);
+        await verifyWorkspaceLayers(dialogs);
+        await dialogs.close();
 
         const controls = await browser.newPage({ hasTouch: true, serviceWorkers: 'block' });
         controls.on('pageerror', err => errors.push(err.message));

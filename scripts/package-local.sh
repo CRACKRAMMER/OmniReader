@@ -4,9 +4,13 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+# Desktop and Android builders share output paths across all package targets.
+exec 9<"$ROOT_DIR"
+flock -n 9 || { echo "ERROR: Cannot acquire packaging lock" >&2; exit 1; }
+
 APP_VERSION="$(node -p "require('./package.json').version")"
 VERSION_TAG="v${APP_VERSION}"
-OUT_DIR="$ROOT_DIR/releases"
+DEST="$ROOT_DIR/releases"
 SIGNING_DIR="$ROOT_DIR/.signing"
 DEFAULT_KEYSTORE="$SIGNING_DIR/omnireader-release.jks"
 KEYSTORE_PROPS="$SIGNING_DIR/keystore.properties"
@@ -19,12 +23,35 @@ log() {
     printf '\n==> %s\n' "$1"
 }
 
-mkdir -p "$OUT_DIR"
-rm -f "$OUT_DIR"/*.tar.gz "$OUT_DIR"/*.rpm "$OUT_DIR"/*.deb "$OUT_DIR"/*.AppImage "$OUT_DIR"/*.apk "$OUT_DIR"/*.idsig "$OUT_DIR"/SHA256SUMS.txt
+# Partial builds have their own versioned manifest, separate from the last full release.
+if [[ "$SKIP_WEB" == 1 && "$SKIP_DESKTOP" == 1 && "$SKIP_ANDROID" == 1 ]]; then
+    echo "ERROR: All package targets were skipped" >&2
+    exit 1
+fi
+if [[ -L "$DEST" ]]; then
+    echo "ERROR: Expected a local releases directory" >&2
+    exit 1
+fi
+if [[ "$SKIP_WEB" == 1 || "$SKIP_DESKTOP" == 1 || "$SKIP_ANDROID" == 1 ]]; then
+    DEST="$DEST/$VERSION_TAG"
+fi
+
+# Keep the previous release in place until every requested target has passed verification.
+WORK="$(mktemp -d "$ROOT_DIR/.package-XXXXXXXX.local")"
+OUT_DIR="$WORK/output"
+cleanup() {
+    if [[ -d "$WORK/previous" && ! -e "$DEST" ]]; then
+        mv -T "$WORK/previous" "$DEST" || return 1
+    fi
+    rm -rf -- "$WORK"
+}
+trap cleanup EXIT
+mkdir "$OUT_DIR"
+shopt -s nullglob
 
 log "OmniReader Local Multi-Platform Packaging (${VERSION_TAG})"
 if [ -n "${VITE_DEFAULT_SOURCE_URL:-}" ]; then
-    echo "Using VITE_DEFAULT_SOURCE_URL=${VITE_DEFAULT_SOURCE_URL}"
+    echo "Using configured default source URL"
 else
     echo "Building neutral distribution (no baked-in default source URL)"
 fi
@@ -32,6 +59,7 @@ fi
 # ── 1. Web PWA Bundle ─────────────────────────────────────────────────────────
 if [ "$SKIP_WEB" != "1" ]; then
     log "Building Web PWA bundle"
+    rm -f dist/index.html dist/_headers dist/sw.js
     npm run build
     test -f dist/index.html
     test -f dist/_headers
@@ -65,6 +93,10 @@ if [ "$SKIP_DESKTOP" != "1" ]; then
         BUNDLE_ARG="$(IFS=,; echo "${BUNDLES[*]}")"
     fi
 
+    BUNDLE_DIR="$ROOT_DIR/src-tauri/target/release/bundle"
+    BIN_PATH="$ROOT_DIR/src-tauri/target/release/omnireader"
+    rm -rf -- "$BUNDLE_DIR"
+    rm -f -- "$BIN_PATH"
     if [ -n "$BUNDLE_ARG" ]; then
         echo "Detected Linux bundlers: ${BUNDLE_ARG}"
         # Arch/newer glibc distros require NO_STRIP=true for linuxdeploy, and APPIMAGE_EXTRACT_AND_RUN=1 avoids FUSE failures
@@ -75,14 +107,23 @@ if [ "$SKIP_DESKTOP" != "1" ]; then
         npx tauri build --no-bundle
     fi
 
-    while IFS= read -r -d '' pkg_file; do
-        cp -v "$pkg_file" "$OUT_DIR/"
-    done < <(find src-tauri/target/release/bundle -type f \( -name "*.rpm" -o -name "*.deb" -o -name "*.AppImage" \) -print0 2>/dev/null || true)
+    # Never collect helper binaries or installers for another version from the bundle tree.
+    if [[ "$BUNDLE_ARG" == all ]]; then BUNDLE_ARG=rpm,deb,appimage; fi
+    IFS=, read -ra REQUESTED <<< "$BUNDLE_ARG"
+    for kind in "${REQUESTED[@]}"; do
+        case "$kind" in
+            rpm) file="OmniReader-${APP_VERSION}-1.x86_64.rpm" ;;
+            deb) file="OmniReader_${APP_VERSION}_amd64.deb" ;;
+            appimage) file="OmniReader_${APP_VERSION}_amd64.AppImage" ;;
+            *) echo "ERROR: Unsupported Linux bundle: $kind" >&2; exit 1 ;;
+        esac
+        test -s "$BUNDLE_DIR/$kind/$file" || { echo "ERROR: Missing $file" >&2; exit 1; }
+        cp "$BUNDLE_DIR/$kind/$file" "$OUT_DIR/"
+    done
 
-    BIN_PATH="$ROOT_DIR/src-tauri/target/release/omnireader"
+    test -s "$BIN_PATH"
     test -x "$BIN_PATH"
-    STAGE_LINUX="$(mktemp -d)"
-    trap 'rm -rf "$STAGE_LINUX"' EXIT
+    STAGE_LINUX="$WORK/linux"
     mkdir -p "$STAGE_LINUX/omnireader-${VERSION_TAG}-linux-x86_64/icons"
     cp "$BIN_PATH" "$STAGE_LINUX/omnireader-${VERSION_TAG}-linux-x86_64/omnireader"
     chmod 755 "$STAGE_LINUX/omnireader-${VERSION_TAG}-linux-x86_64/omnireader"
@@ -109,8 +150,6 @@ EOF
 
     LINUX_TARBALL="$OUT_DIR/omnireader-${VERSION_TAG}-linux-x86_64.tar.gz"
     tar -czf "$LINUX_TARBALL" -C "$STAGE_LINUX" "omnireader-${VERSION_TAG}-linux-x86_64"
-    rm -rf "$STAGE_LINUX"
-    trap - EXIT
     echo "Created: $LINUX_TARBALL"
 fi
 
@@ -125,7 +164,7 @@ ensure_persistent_keystore() {
         STORE_PASS="${ANDROID_KEYSTORE_PASSWORD:?ANDROID_KEYSTORE_PASSWORD must be set when ANDROID_KEYSTORE_PATH is used}"
         KEY_PASS="${ANDROID_KEY_PASSWORD:-$STORE_PASS}"
         test -f "$KEYSTORE_FILE"
-        echo "Using external Android keystore: $KEYSTORE_FILE (alias: $KEY_ALIAS)"
+        echo "Using external Android keystore"
         return
     fi
 
@@ -135,10 +174,14 @@ ensure_persistent_keystore() {
         KEY_ALIAS="$(awk -F= '$1=="keyAlias"{print substr($0, index($0,$2))}' "$KEYSTORE_PROPS")"
         STORE_PASS="$(awk -F= '$1=="storePassword"{print substr($0, index($0,$2))}' "$KEYSTORE_PROPS")"
         KEY_PASS="$(awk -F= '$1=="keyPassword"{print substr($0, index($0,$2))}' "$KEYSTORE_PROPS")"
-        echo "Reusing persistent Android release keystore: $KEYSTORE_FILE (alias: $KEY_ALIAS)"
+        echo "Reusing persistent Android release keystore"
     else
         if [ -f "$KEYSTORE_FILE" ] && [ ! -f "$KEYSTORE_PROPS" ]; then
             echo "ERROR: $KEYSTORE_FILE exists without $KEYSTORE_PROPS. Supply ANDROID_KEYSTORE_PATH / ANDROID_KEY_* env vars or restore keystore.properties." >&2
+            exit 1
+        fi
+        if [[ -e "$KEYSTORE_PROPS" || -L "$KEYSTORE_PROPS" || -L "$KEYSTORE_FILE" ]]; then
+            echo "ERROR: Incomplete signing configuration. Restore the original keystore and properties." >&2
             exit 1
         fi
         KEY_ALIAS="omnireader-release"
@@ -227,15 +270,26 @@ if [ "$SKIP_ANDROID" != "1" ]; then
 
     ensure_persistent_keystore
 
+    APK_DIR="$ROOT_DIR/src-tauri/gen/android/app/build/outputs/apk"
+    rm -f -- "$APK_DIR"/*/release/*.apk "$APK_DIR"/release/*.apk
     npx tauri android build --apk --target aarch64
 
-    UNSIGNED_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*-unsigned.apk' | head -n1)"
-    if [ -z "$UNSIGNED_APK" ]; then
-        UNSIGNED_APK="$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | head -n1)"
+    APKS=( "$APK_DIR"/*/release/*-release-unsigned.apk "$APK_DIR"/release/*-release-unsigned.apk )
+    if [[ ${#APKS[@]} != 1 ]]; then
+        echo "ERROR: Expected exactly one new unsigned release APK" >&2
+        exit 1
     fi
-    test -f "$UNSIGNED_APK"
+    UNSIGNED_APK="${APKS[0]}"
+    "$BUILD_TOOLS_DIR/aapt" dump badging "$UNSIGNED_APK" > "$WORK/badging"
+    if ! grep -Fq "package: name='com.crackrammer.omnireader'" "$WORK/badging" ||
+        ! grep -Fq "versionName='$APP_VERSION'" "$WORK/badging" ||
+        ! grep -Eq "^native-code: 'arm64-v8a'[[:space:]]*$" "$WORK/badging" ||
+        grep -q '^application-debuggable' "$WORK/badging"; then
+        echo "ERROR: Expected a non-debug arm64-v8a APK at version $APP_VERSION" >&2
+        exit 1
+    fi
 
-    ALIGNED_APK="$(mktemp --suffix=.apk)"
+    ALIGNED_APK="$WORK/aligned.apk"
     "$BUILD_TOOLS_DIR/zipalign" -p -f 4 "$UNSIGNED_APK" "$ALIGNED_APK"
 
     SIGNED_APK="$OUT_DIR/OmniReader_${VERSION_TAG}_android_arm64.apk"
@@ -254,10 +308,29 @@ if [ "$SKIP_ANDROID" != "1" ]; then
 fi
 
 # ── 4. Generate & Verify SHA256SUMS.txt ───────────────────────────────────────
+# A subsequent partial build can retain verified outputs from other targets of the same version.
+if [[ -d "$DEST" && "$DEST" != "$ROOT_DIR/releases" ]]; then
+    (
+        cd "$DEST"
+        keep=()
+        if [[ "$SKIP_WEB" == 1 ]]; then keep+=("omnireader-web-${VERSION_TAG}.tar.gz"); fi
+        if [[ "$SKIP_ANDROID" == 1 ]]; then keep+=("OmniReader_${VERSION_TAG}_android_arm64.apk"); fi
+        if [[ "$SKIP_DESKTOP" == 1 ]]; then
+            keep+=("omnireader-${VERSION_TAG}-linux-x86_64.tar.gz" "OmniReader-${APP_VERSION}-1.x86_64.rpm"
+                   "OmniReader_${APP_VERSION}_amd64.deb" "OmniReader_${APP_VERSION}_amd64.AppImage")
+        fi
+        for file in "${keep[@]}"; do
+            [[ -f "$file" ]] || continue
+            digest="$(sha256sum "$file")"
+            grep -Fxq "$digest" SHA256SUMS.txt || { echo "ERROR: Cannot verify $file" >&2; exit 1; }
+            cp "$file" "$OUT_DIR/"
+        done
+    )
+fi
+
 log "Generating SHA256SUMS.txt"
 (
     cd "$OUT_DIR"
-    shopt -s nullglob
     ARTIFACTS=( *.tar.gz *.rpm *.deb *.AppImage *.apk )
     if [ "${#ARTIFACTS[@]}" -eq 0 ]; then
         echo "ERROR: No release artifacts found in $OUT_DIR" >&2
@@ -267,5 +340,27 @@ log "Generating SHA256SUMS.txt"
     sha256sum -c SHA256SUMS.txt
 )
 
-log "All local release artifacts ready in ./releases/"
-ls -lh "$OUT_DIR"
+# Preserve user files and versioned test builds. Only replace our release artifacts.
+if [[ -e "$DEST" ]]; then
+    [[ -d "$DEST" && ! -L "$DEST" ]] || { echo "ERROR: Invalid release directory" >&2; exit 1; }
+    shopt -s dotglob
+    for prior in "$DEST"/*; do
+        case "${prior##*/}" in
+            omnireader-web-v*.tar.gz|omnireader-v*-linux-x86_64.tar.gz|OmniReader-*.rpm|\
+            OmniReader_*.deb|OmniReader_*.AppImage|OmniReader_v*_android_arm64.apk|\
+            OmniReader_v*_android_arm64.apk.idsig|SHA256SUMS.txt) continue ;;
+        esac
+        cp -a -- "$prior" "$OUT_DIR/"
+    done
+    chmod --reference="$DEST" "$OUT_DIR"
+    # Use a single rename where available. The EXIT trap rolls back the portable fallback.
+    if ! mv --exchange -T "$OUT_DIR" "$DEST" 2>/dev/null; then
+        mv -T "$DEST" "$WORK/previous"
+        mv -T "$OUT_DIR" "$DEST"
+    fi
+else
+    mkdir -p "${DEST%/*}"
+    mv -T "$OUT_DIR" "$DEST"
+fi
+log "Local release artifacts ready in $DEST/"
+ls -lh "$DEST"

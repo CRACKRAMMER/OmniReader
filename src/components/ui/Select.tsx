@@ -3,12 +3,13 @@ import {
     useEffect,
     useId,
     useLayoutEffect,
-    useMemo,
     useRef,
     useState,
     type KeyboardEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { useSelection } from '@crackrammer/prism-design-react';
+import { useI18n } from '../../i18n/index.ts';
 import { registerSelectDismiss } from './selectBack.ts';
 import { IconCheck, IconChevronDown, IconClose } from './Icons.tsx';
 
@@ -44,7 +45,10 @@ export function Select<T extends string = string>({
     const triggerRef = useRef<HTMLButtonElement | null>(null);
     const panelRef = useRef<HTMLDivElement | null>(null);
     const [open, setOpen] = useState(false);
-    const [activeIdx, setActiveIdx] = useState(-1);
+    const { t } = useI18n();
+    const { active, activate, navigate } = useSelection({ options, value: [value] });
+    const activeIdx = options.findIndex(option => option === active);
+    const activeId = activeIdx < 0 ? undefined : `${listboxId}-option-${activeIdx}`;
     const [coords, setCoords] = useState<{
         left: number;
         top: number;
@@ -59,11 +63,7 @@ export function Select<T extends string = string>({
         bottomSheet: false,
     });
 
-    const selectedIndex = useMemo(
-        () => options.findIndex(o => o.value === value),
-        [options, value],
-    );
-    const selectedOption = selectedIndex >= 0 ? options[selectedIndex] : null;
+    const selectedOption = options.find(option => option.value === value);
 
     const updatePosition = useCallback(
         (closeIfOffscreen = false) => {
@@ -95,7 +95,7 @@ export function Select<T extends string = string>({
             const spaceAbove = rect.top - 12;
             const placeAbove = spaceBelow < estimatedHeight && spaceAbove > spaceBelow;
             const maxHeight = Math.max(
-                120,
+                40,
                 Math.min(280, placeAbove ? spaceAbove - 6 : spaceBelow - 6),
             );
             const desiredWidth = Math.min(vw - 16, Math.max(rect.width, 168));
@@ -119,9 +119,24 @@ export function Select<T extends string = string>({
         if (restoreFocus) triggerRef.current?.focus({ preventScroll: true });
     }, []);
 
+    if (open && (disabled || !options.length)) setOpen(false);
+
     useLayoutEffect(() => {
         if (open) return registerSelectDismiss(dismiss);
     }, [open, dismiss]);
+
+    // Re-evaluate after switching between a bottom sheet and a narrower dropdown.
+    useLayoutEffect(() => {
+        const panel = panelRef.current;
+        if (!open || !panel || !activeId) return;
+        const item = document.getElementById(activeId);
+        if (!item || !panel.contains(item)) return;
+        const list = item.parentElement!;
+        const bounds = list.getBoundingClientRect();
+        const rect = item.getBoundingClientRect();
+        if (rect.top < bounds.top) list.scrollTop -= bounds.top - rect.top;
+        else if (rect.bottom > bounds.bottom) list.scrollTop += rect.bottom - bounds.bottom;
+    }, [open, activeId, coords]);
 
     useEffect(() => {
         if (!open) return;
@@ -152,7 +167,7 @@ export function Select<T extends string = string>({
     const openMenu = () => {
         if (disabled || options.length === 0) return;
         updatePosition();
-        setActiveIdx(selectedIndex >= 0 ? selectedIndex : 0);
+        activate(undefined);
         setOpen(true);
     };
 
@@ -162,44 +177,18 @@ export function Select<T extends string = string>({
         dismiss();
     };
 
-    const moveActive = (delta: number) => {
-        if (options.length === 0) return;
-        let idx = activeIdx < 0 ? Math.max(0, selectedIndex) : activeIdx;
-        for (let step = 0; step < options.length; step++) {
-            idx = (idx + delta + options.length) % options.length;
-            if (!options[idx]?.disabled) {
-                setActiveIdx(idx);
-                return;
-            }
-        }
-    };
-
     const handleTriggerKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
-        if (disabled) return;
-        if (e.key === 'ArrowDown') {
+        if (disabled || e.nativeEvent.isComposing || e.keyCode === 229) return;
+        if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault();
+            if (e.repeat) return;
             if (!open) openMenu();
-            else moveActive(1);
-        } else if (e.key === 'ArrowUp') {
+            else if (activeIdx >= 0) commitOption(options[activeIdx]);
+        } else if (open) {
+            navigate(e);
+        } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
             e.preventDefault();
-            if (!open) openMenu();
-            else moveActive(-1);
-        } else if (e.key === 'Home' && open) {
-            e.preventDefault();
-            setActiveIdx(0);
-        } else if (e.key === 'End' && open) {
-            e.preventDefault();
-            setActiveIdx(Math.max(0, options.length - 1));
-        } else if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            if (!open) {
-                openMenu();
-            } else if (activeIdx >= 0 && options[activeIdx]) {
-                commitOption(options[activeIdx]);
-            }
-        } else if (e.key === 'Escape' && open) {
-            e.preventDefault();
-            setOpen(false);
+            openMenu();
         }
     };
 
@@ -219,6 +208,7 @@ export function Select<T extends string = string>({
                 aria-haspopup="listbox"
                 aria-expanded={open}
                 aria-controls={open ? listboxId : undefined}
+                aria-activedescendant={open ? activeId : undefined}
                 data-testid={testId}
                 data-select-value={value}
                 onClick={() => (open ? setOpen(false) : openMenu())}
@@ -263,7 +253,7 @@ export function Select<T extends string = string>({
                                       <button
                                           type="button"
                                           onClick={() => dismiss()}
-                                          aria-label="Close"
+                                          aria-label={t('common.close')}
                                           className="p-1 rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] cursor-pointer"
                                       >
                                           <IconClose size={15} />
@@ -275,21 +265,23 @@ export function Select<T extends string = string>({
                                   >
                                       {options.map((opt, idx) => {
                                           const selected = opt.value === value;
-                                          const active = idx === activeIdx;
+                                          const isActive = idx === activeIdx;
                                           return (
                                               <button
                                                   key={opt.value}
                                                   type="button"
                                                   role="option"
+                                                  tabIndex={-1}
+                                                  id={`${listboxId}-option-${idx}`}
                                                   aria-selected={selected}
                                                   disabled={opt.disabled}
                                                   data-option-value={opt.value}
                                                   onClick={() => commitOption(opt)}
-                                                  onMouseEnter={() => setActiveIdx(idx)}
-                                                  className={`w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-left text-sm transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                                                  onMouseMove={() => !opt.disabled && activate(opt.value)}
+                                                  className={`w-full shrink-0 flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-left text-sm transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${isActive ? 'ring-1 ring-inset ring-[var(--accent)]' : ''} ${
                                                       selected
                                                           ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
-                                                          : active
+                                                          : isActive
                                                             ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
                                                             : 'text-[var(--text-primary)] hover:bg-[var(--bg-elevated)]'
                                                   }`}
@@ -328,21 +320,23 @@ export function Select<T extends string = string>({
                               >
                                   {options.map((opt, idx) => {
                                       const selected = opt.value === value;
-                                      const active = idx === activeIdx;
+                                      const isActive = idx === activeIdx;
                                       return (
                                           <button
                                               key={opt.value}
                                               type="button"
                                               role="option"
+                                              tabIndex={-1}
+                                              id={`${listboxId}-option-${idx}`}
                                               aria-selected={selected}
                                               disabled={opt.disabled}
                                               data-option-value={opt.value}
                                               onClick={() => commitOption(opt)}
-                                              onMouseEnter={() => setActiveIdx(idx)}
-                                              className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-left text-xs sm:text-sm transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                                              onMouseMove={() => !opt.disabled && activate(opt.value)}
+                                              className={`w-full shrink-0 flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-left text-xs sm:text-sm transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
                                                   selected
                                                       ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-semibold'
-                                                      : active
+                                                      : isActive
                                                         ? 'bg-[var(--bg-elevated)] text-[var(--text-primary)]'
                                                         : 'text-[var(--text-primary)] hover:bg-[var(--bg-elevated)]'
                                               }`}

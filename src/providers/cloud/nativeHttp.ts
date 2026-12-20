@@ -113,6 +113,7 @@ export async function cloudHttpRequest(
             headers: req.headers,
             body: fetchBody,
             signal: controller?.signal,
+            cache: 'no-store',
         });
         const MAX_CLOUD_HTTP_BYTES = 105 * 1024 * 1024;
         const cl = Number(res.headers.get('content-length') || '0');
@@ -160,5 +161,29 @@ export async function cloudHttpRequest(
         };
     } finally {
         if (timer) clearTimeout(timer);
+    }
+}
+
+// Guard mutable snapshots and indexes. A second read is best effort on servers
+// without strong validators, especially after uploading a batch of large files.
+export async function snapshotWriteHeaders(
+    original: CloudHttpResponse,
+    reload: () => Promise<CloudHttpResponse>,
+): Promise<Record<string, string>> {
+    if (original.status === 404) return { 'If-None-Match': '*' };
+    const etag = original.headers.etag;
+    if (etag?.startsWith('"') && etag.endsWith('"')) return { 'If-Match': etag };
+    await verifyCloudSnapshot(original.text(), reload);
+    return {};
+}
+
+// A successful write response alone does not prove the server stored this snapshot.
+export async function verifyCloudSnapshot(
+    expected: string,
+    reload: () => Promise<CloudHttpResponse>,
+): Promise<void> {
+    const current = await reload();
+    if (!current.ok || current.text() !== expected) {
+        throw new Error('Cloud data changed during sync. Retry to merge the latest changes.');
     }
 }

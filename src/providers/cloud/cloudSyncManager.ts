@@ -1,4 +1,4 @@
-import { deleteKv, getKv, setKv } from '../../storage/repositories.ts';
+import { deleteKv, getKv, setKv, updateKvIfUnchanged } from '../../storage/repositories.ts';
 import { hydrateLocalLibrary } from '../../stores/libraryStore.ts';
 import { hydrateReaderStore } from '../../stores/readerStore.ts';
 import { hydrateReadingStats } from '../../stores/statsStore.ts';
@@ -28,6 +28,32 @@ const GDRIVE_CONFIG_KV = 'cloud_gdrive_config_v1';
 const WEBDAV_CRED_ID = '__cloud_webdav__';
 const GDRIVE_CRED_ID = '__cloud_gdrive__';
 
+// Serialize only the local read/check/write phase. A pending network request must
+// never prevent the user from disconnecting or replacing their account.
+let pendingAccountWrite = Promise.resolve();
+
+async function withCloudAccountLock<T>(operation: () => Promise<T>): Promise<T> {
+    if (typeof navigator !== 'undefined' && navigator.locks) {
+        return await navigator.locks.request('omnireader-cloud-accounts', operation);
+    }
+    const result = pendingAccountWrite.then(operation);
+    pendingAccountWrite = result.then(() => {}, () => {});
+    return result;
+}
+
+function matchesWebDavAccount(
+    config: Pick<WebDavSyncConfig, 'url' | 'username'>,
+    credential: SourceCredentialEntry | null | undefined,
+): credential is SourceCredentialEntry {
+    if (!credential?.base_url || !credential.access_token) return false;
+    try {
+        return new URL(config.url).origin === new URL(credential.base_url).origin &&
+            config.username === (credential.user_name ?? '');
+    } catch {
+        return false;
+    }
+}
+
 export interface CloudSyncOverview {
     webdav: (WebDavSyncConfig & { hasPassword: boolean }) | null;
     gdrive: (GoogleDriveSyncConfig & { connected: boolean }) | null;
@@ -52,7 +78,7 @@ export async function loadCloudSyncOverview(): Promise<CloudSyncOverview> {
         webdav: webdavCfg?.url
             ? {
                   ...webdavCfg,
-                  hasPassword: Boolean(webdavCred?.access_token),
+                  hasPassword: matchesWebDavAccount(webdavCfg, webdavCred),
               }
             : null,
         gdrive: {
@@ -75,61 +101,64 @@ export async function saveAndTestWebDavConfig(input: {
     const existingCred = await getCloudCredential(WEBDAV_CRED_ID);
     const trimmedUrl = input.url.trim();
     const trimmedUser = input.username.trim();
-    let canReusePassword = false;
-    if (!input.password && existingCred?.access_token && existingCred.base_url) {
-        try {
-            const nextOrigin = new URL(trimmedUrl).origin;
-            const prevOrigin = new URL(existingCred.base_url).origin;
-            canReusePassword =
-                nextOrigin === prevOrigin && (existingCred.user_name ?? '') === trimmedUser;
-        } catch {
-            canReusePassword = false;
-        }
-    }
+    const canReusePassword = matchesWebDavAccount({ url: trimmedUrl, username: trimmedUser }, existingCred);
     const effectivePassword = input.password || (canReusePassword ? existingCred?.access_token : '') || '';
     const testRes = await testWebDavConnection(
         { url: trimmedUrl, username: trimmedUser },
         effectivePassword,
     );
 
-    const prevCfg = await getKv<WebDavSyncConfig>(WEBDAV_CONFIG_KV);
-    const cfg: WebDavSyncConfig = {
-        url: input.url.trim(),
-        username: input.username.trim(),
-        syncBookFiles: input.syncBookFiles,
-        lastSyncAt: prevCfg?.lastSyncAt ?? null,
-    };
-    await setKv(WEBDAV_CONFIG_KV, cfg);
-    if (effectivePassword) {
-        await saveSourceCredential(
-            {
-                source_id: WEBDAV_CRED_ID,
-                base_url: cfg.url,
-                auth_type: 'bearer_token',
-                access_token: effectivePassword,
-                refresh_token: null,
-                expires_at: null,
-                session_id: null,
-                user_name: cfg.username,
-                updated_at: Date.now(),
-            },
-            { persistWebSession: true, setActiveSync: false },
-        );
-    }
+    await withCloudAccountLock(async () => {
+        const current = await getCloudCredential(WEBDAV_CRED_ID);
+        if (current?.updated_at !== existingCred?.updated_at || current?.access_token !== existingCred?.access_token) {
+            throw new Error('WebDAV connection changed. Test the current settings again.');
+        }
+        const prevCfg = await getKv<WebDavSyncConfig>(WEBDAV_CONFIG_KV);
+        const cfg: WebDavSyncConfig = {
+            url: trimmedUrl,
+            username: trimmedUser,
+            syncBookFiles: input.syncBookFiles,
+            lastSyncAt: prevCfg?.url === trimmedUrl && prevCfg.username === trimmedUser
+                ? prevCfg.lastSyncAt ?? null : null,
+        };
+        if (effectivePassword) {
+            await saveSourceCredential(
+                {
+                    source_id: WEBDAV_CRED_ID,
+                    base_url: cfg.url,
+                    auth_type: 'bearer_token',
+                    access_token: effectivePassword,
+                    refresh_token: null,
+                    expires_at: null,
+                    session_id: null,
+                    user_name: cfg.username,
+                    updated_at: Date.now(),
+                },
+                { persistWebSession: true, setActiveSync: false },
+            );
+        } else if (existingCred) {
+            await deleteSourceCredential(WEBDAV_CRED_ID);
+        }
+        await setKv(WEBDAV_CONFIG_KV, cfg);
+    });
     return { entriesCount: testRes.entriesCount };
 }
 
 export async function clearWebDavConfig(): Promise<void> {
-    await deleteKv(WEBDAV_CONFIG_KV);
-    await deleteSourceCredential(WEBDAV_CRED_ID).catch(() => {});
+    await withCloudAccountLock(async () => {
+        await deleteKv(WEBDAV_CONFIG_KV);
+        await deleteSourceCredential(WEBDAV_CRED_ID).catch(() => {});
+    });
 }
 
 export async function runWebDavSyncNow(syncBookFilesOverride?: boolean): Promise<CloudSyncResult> {
-    const cfg = await getKv<WebDavSyncConfig>(WEBDAV_CONFIG_KV);
+    const [cfg, cred] = await withCloudAccountLock(() => Promise.all([
+        getKv<WebDavSyncConfig>(WEBDAV_CONFIG_KV),
+        getCloudCredential(WEBDAV_CRED_ID),
+    ]));
     if (!cfg?.url) {
         throw new Error('WebDAV is not configured');
     }
-    const cred = await getCloudCredential(WEBDAV_CRED_ID);
     const nextCfg: WebDavSyncConfig = {
         ...cfg,
         syncBookFiles: syncBookFilesOverride ?? cfg.syncBookFiles,
@@ -137,11 +166,9 @@ export async function runWebDavSyncNow(syncBookFilesOverride?: boolean): Promise
 
     const result = await syncWithWebDav({
         config: nextCfg,
-        password: cred?.access_token ?? '',
-    });
-
-    await setKv(WEBDAV_CONFIG_KV, { ...nextCfg, lastSyncAt: result.syncedAt });
-    await hydrateAllAfterCloudSync();
+        password: matchesWebDavAccount(cfg, cred) ? cred.access_token : '',
+    }).finally(hydrateAllAfterCloudSync);
+    await updateKvIfUnchanged(WEBDAV_CONFIG_KV, cfg, { ...nextCfg, lastSyncAt: result.syncedAt });
     return result;
 }
 
@@ -167,28 +194,30 @@ export async function connectGoogleDriveAccount(input: {
         email: undefined,
         displayName: undefined,
     }));
-    await saveSourceCredential(
-        {
-            source_id: GDRIVE_CRED_ID,
-            base_url: 'https://www.googleapis.com/drive/v3',
-            auth_type: 'oauth2_pkce',
-            access_token: token.access_token,
-            refresh_token: token.refresh_token,
-            expires_at: token.expires_at,
-            session_id: null,
-            user_email: info.email,
-            user_name: info.displayName,
-            updated_at: Date.now(),
-        },
-        { persistWebSession: true, setActiveSync: false },
-    );
-    await setKv(GDRIVE_CONFIG_KV, {
-        clientId,
-        email: info.email,
-        displayName: info.displayName,
-        syncBookFiles: input.syncBookFiles,
-        lastSyncAt: prevCfg?.lastSyncAt ?? null,
-    } satisfies GoogleDriveSyncConfig);
+    await withCloudAccountLock(async () => {
+        await saveSourceCredential(
+            {
+                source_id: GDRIVE_CRED_ID,
+                base_url: 'https://www.googleapis.com/drive/v3',
+                auth_type: 'oauth2_pkce',
+                access_token: token.access_token,
+                refresh_token: token.refresh_token,
+                expires_at: token.expires_at,
+                session_id: null,
+                user_email: info.email,
+                user_name: info.displayName,
+                updated_at: Date.now(),
+            },
+            { persistWebSession: true, setActiveSync: false },
+        );
+        await setKv(GDRIVE_CONFIG_KV, {
+            clientId,
+            email: info.email,
+            displayName: info.displayName,
+            syncBookFiles: input.syncBookFiles,
+            lastSyncAt: prevCfg?.lastSyncAt ?? null,
+        } satisfies GoogleDriveSyncConfig);
+    });
     return { connected: true, email: info.email };
 }
 
@@ -200,34 +229,47 @@ export async function completeWebGoogleDriveCallbackIfPresent(): Promise<string 
         email: undefined,
         displayName: undefined,
     }));
-    await saveSourceCredential(
-        {
-            source_id: GDRIVE_CRED_ID,
-            base_url: 'https://www.googleapis.com/drive/v3',
-            auth_type: 'oauth2_pkce',
-            access_token: res.token.access_token,
-            refresh_token: res.token.refresh_token,
-            expires_at: res.token.expires_at,
-            session_id: null,
-            user_email: info.email,
-            user_name: info.displayName,
-            updated_at: Date.now(),
-        },
-        { persistWebSession: true, setActiveSync: false },
-    );
-    await setKv(GDRIVE_CONFIG_KV, {
-        clientId: res.clientId,
-        email: info.email,
-        displayName: info.displayName,
-        syncBookFiles: prevCfg?.syncBookFiles ?? false,
-        lastSyncAt: prevCfg?.lastSyncAt ?? null,
-    } satisfies GoogleDriveSyncConfig);
+    await withCloudAccountLock(async () => {
+        await saveSourceCredential(
+            {
+                source_id: GDRIVE_CRED_ID,
+                base_url: 'https://www.googleapis.com/drive/v3',
+                auth_type: 'oauth2_pkce',
+                access_token: res.token.access_token,
+                refresh_token: res.token.refresh_token,
+                expires_at: res.token.expires_at,
+                session_id: null,
+                user_email: info.email,
+                user_name: info.displayName,
+                updated_at: Date.now(),
+            },
+            { persistWebSession: true, setActiveSync: false },
+        );
+        await setKv(GDRIVE_CONFIG_KV, {
+            clientId: res.clientId,
+            email: info.email,
+            displayName: info.displayName,
+            syncBookFiles: prevCfg?.syncBookFiles ?? false,
+            lastSyncAt: prevCfg?.lastSyncAt ?? null,
+        } satisfies GoogleDriveSyncConfig);
+    });
     return info.email || 'Google Drive';
 }
 
 export async function disconnectGoogleDriveAccount(): Promise<void> {
-    const existingCred = await getCloudCredential(GDRIVE_CRED_ID).catch(() => null);
-    const tokenToRevoke = existingCred?.refresh_token || existingCred?.access_token;
+    const tokenToRevoke = await withCloudAccountLock(async () => {
+        const existingCred = await getCloudCredential(GDRIVE_CRED_ID);
+        const prevCfg = await getKv<GoogleDriveSyncConfig>(GDRIVE_CONFIG_KV);
+        if (prevCfg) {
+            await setKv(GDRIVE_CONFIG_KV, {
+                clientId: prevCfg.clientId,
+                syncBookFiles: prevCfg.syncBookFiles,
+                lastSyncAt: null,
+            } satisfies GoogleDriveSyncConfig);
+        }
+        await deleteSourceCredential(GDRIVE_CRED_ID);
+        return existingCred?.refresh_token || existingCred?.access_token;
+    });
     if (tokenToRevoke) {
         const body = new URLSearchParams({ token: tokenToRevoke }).toString();
         await globalThis
@@ -238,15 +280,6 @@ export async function disconnectGoogleDriveAccount(): Promise<void> {
             })
             .catch(() => {});
     }
-    const prevCfg = await getKv<GoogleDriveSyncConfig>(GDRIVE_CONFIG_KV);
-    if (prevCfg) {
-        await setKv(GDRIVE_CONFIG_KV, {
-            clientId: prevCfg.clientId,
-            syncBookFiles: prevCfg.syncBookFiles,
-            lastSyncAt: null,
-        } satisfies GoogleDriveSyncConfig);
-    }
-    await deleteSourceCredential(GDRIVE_CRED_ID).catch(() => {});
 }
 
 export async function updateGoogleDriveSyncBooksOption(syncBookFiles: boolean): Promise<void> {
@@ -263,8 +296,10 @@ export async function updateGoogleDriveSyncBooksOption(syncBookFiles: boolean): 
 export async function runGoogleDriveSyncNow(
     syncBookFilesOverride?: boolean,
 ): Promise<CloudSyncResult> {
-    const cfg = await getKv<GoogleDriveSyncConfig>(GDRIVE_CONFIG_KV);
-    const cred = await getCloudCredential(GDRIVE_CRED_ID);
+    const [cfg, cred] = await withCloudAccountLock(() => Promise.all([
+        getKv<GoogleDriveSyncConfig>(GDRIVE_CONFIG_KV),
+        getCloudCredential(GDRIVE_CRED_ID),
+    ]));
     if (!cfg?.clientId || !cred?.access_token) {
         throw new Error('Google Drive is not connected');
     }
@@ -276,15 +311,19 @@ export async function runGoogleDriveSyncNow(
     const result = await syncWithGoogleDrive({
         config: nextCfg,
         credential: cred,
-        onTokenUpdated: async nextCred => {
+        onTokenUpdated: nextCred => withCloudAccountLock(async () => {
+            const current = await getCloudCredential(GDRIVE_CRED_ID);
+            if (!current || current.updated_at !== cred.updated_at ||
+                current.access_token !== cred.access_token || current.refresh_token !== cred.refresh_token) {
+                throw new Error('Google Drive connection changed. Restart sync with the current account.');
+            }
             await saveSourceCredential(nextCred, {
                 persistWebSession: true,
                 setActiveSync: false,
             });
-        },
-    });
-    await setKv(GDRIVE_CONFIG_KV, { ...nextCfg, lastSyncAt: result.syncedAt });
-    await hydrateAllAfterCloudSync();
+        }),
+    }).finally(hydrateAllAfterCloudSync);
+    await updateKvIfUnchanged(GDRIVE_CONFIG_KV, cfg, { ...nextCfg, lastSyncAt: result.syncedAt });
     return result;
 }
 

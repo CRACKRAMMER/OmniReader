@@ -10,6 +10,7 @@ import type { UnifiedBookItem } from '../../types/index.ts';
 
 export interface BookContextTarget {
     book: UnifiedBookItem;
+    trigger: HTMLElement | null;
     mode: 'cursor' | 'sheet';
     x: number;
     y: number;
@@ -59,6 +60,7 @@ export function useBookContextTrigger(onOpen: (target: BookContextTarget) => voi
                 clearLongPress();
                 onOpenRef.current({
                     book,
+                    trigger: e.currentTarget.querySelector('button'),
                     mode: 'cursor',
                     x: e.clientX,
                     y: e.clientY,
@@ -69,6 +71,7 @@ export function useBookContextTrigger(onOpen: (target: BookContextTarget) => voi
                     clearLongPress();
                     return;
                 }
+                const trigger = e.currentTarget.querySelector('button');
                 const touch = e.touches[0];
                 const startX = touch.clientX;
                 const startY = touch.clientY;
@@ -86,6 +89,7 @@ export function useBookContextTrigger(onOpen: (target: BookContextTarget) => voi
                     }
                     onOpenRef.current({
                         book,
+                        trigger,
                         mode: 'sheet',
                         x: startX,
                         y: startY,

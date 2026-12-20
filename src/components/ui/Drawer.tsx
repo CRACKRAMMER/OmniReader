@@ -1,5 +1,7 @@
 import { Button as IconButton } from '@crackrammer/prism-design-react';
 import { useEffect, useRef, useState, type ReactNode, type TouchEvent } from 'react';
+import { useI18n } from '../../i18n/index.ts';
+import { useDialogLayer } from './useDialogLayer.ts';
 import { IconClose } from './Icons.tsx';
 
 const DRAWER_EXIT_MS = 240;
@@ -74,17 +76,8 @@ export function Drawer({
         return () => window.clearTimeout(timer);
     }, [open, rendered]);
 
-    useEffect(() => {
-        if (!open) return;
-        const onKey = (e: KeyboardEvent) => {
-            if (e.key === 'Escape') {
-                e.stopPropagation();
-                onClose();
-            }
-        };
-        window.addEventListener('keydown', onKey);
-        return () => window.removeEventListener('keydown', onKey);
-    }, [open, onClose]);
+    const { t } = useI18n();
+    const dialog = useDialogLayer(open, onClose);
 
     if (!rendered) return null;
 
@@ -178,6 +171,9 @@ export function Drawer({
     return (
         <div
             className={`fixed inset-0 z-50 flex overflow-hidden ${open ? '' : 'pointer-events-none'}`}
+            ref={dialog}
+            tabIndex={-1}
+            inert={!open}
             role="dialog"
             aria-modal="true"
             aria-label={title}
@@ -241,7 +237,7 @@ export function Drawer({
                         iconOnly
                         icon={<IconClose size={18} />}
                         onClick={onClose}
-                        aria-label="Close drawer"
+                        aria-label={t('common.close')}
                         data-testid="drawer-close-btn"
                         className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
                     />

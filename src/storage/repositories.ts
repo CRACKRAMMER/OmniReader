@@ -1,3 +1,4 @@
+import { bookStateForWire, bookStateTime, type StoredBookState } from './bookState.ts';
 import { onDbReset, reqToPromise, runTx, STORES } from './db.ts';
 import {
     DEFAULT_TAP_ZONE_LEFT_RATIO,
@@ -453,13 +454,51 @@ export async function putBookMeta(meta: BookMeta): Promise<void> {
     });
 }
 
+export async function patchExistingBook(
+    id: BookId,
+    change: (current: BookMeta) => BookMeta,
+): Promise<BookMeta | undefined> {
+    return runTx(STORES.BOOK_META, 'readwrite', async s => {
+        const store = s[STORES.BOOK_META];
+        const meta = await reqToPromise<BookMeta | undefined>(store.get(id));
+        if (!meta) return undefined;
+        const next = change(meta);
+        await reqToPromise(store.put(next));
+        return next;
+    });
+}
+
 export async function saveBookBundle(
     meta: BookMeta,
     payload: BookPayload,
     resources?: Map<string, { mime: string; blob: Blob }>,
 ): Promise<void> {
-    const names = [STORES.BOOK_META, STORES.BOOK_PAYLOADS, STORES.BOOK_RESOURCES];
+    const names = [STORES.BOOK_META, STORES.BOOK_PAYLOADS, STORES.BOOK_RESOURCES, STORES.KV_SETTINGS];
     await runTx(names, 'readwrite', async s => {
+        // Parsing and downloading can outlive a concurrent shelf edit or restore.
+        const current = await reqToPromise<BookMeta | undefined>(s[STORES.BOOK_META].get(meta.id));
+        const row = await reqToPromise<KvEntry<Record<BookId, StoredBookState>> | undefined>(
+            s[STORES.KV_SETTINGS].get(SYNCED_BOOK_STATES_KV),
+        );
+        const saved = row?.value[meta.id];
+        if (current && bookStateTime(current) >= bookStateTime(meta)) {
+            meta = {
+                ...meta,
+                readingStatus: current.readingStatus ?? saved?.reading_status ?? 'unread',
+                collectionIds: current.collectionIds ?? saved?.collection_ids ?? [],
+                stateUpdatedAt: bookStateTime(current),
+                stateDirty: current.stateDirty,
+            };
+        }
+        if (saved && saved.updated_at > bookStateTime(meta)) {
+            meta = {
+                ...meta,
+                readingStatus: saved.reading_status,
+                collectionIds: saved.collection_ids,
+                stateUpdatedAt: saved.updated_at,
+                stateDirty: Boolean(saved.pendingRestore),
+            };
+        }
         const ops: Array<Promise<unknown>> = [
             reqToPromise(s[STORES.BOOK_META].put(meta)),
             reqToPromise(s[STORES.BOOK_PAYLOADS].put(payload)),
@@ -661,15 +700,19 @@ export async function updateLocalBookState(
             addedAt: fallbackSeed!.addedAt ?? now,
             lastOpenedAt: fallbackSeed!.lastOpenedAt ?? 0,
             updatedAt: now,
-            stateDirty: false,
+            stateDirty: fallbackSeed?.stateDirty ?? false,
+            stateUpdatedAt: fallbackSeed?.stateUpdatedAt ?? 0,
         };
         const stateChanged =
             patch.readingStatus !== undefined || patch.collectionIds !== undefined;
         const next: BookMeta = {
             ...base,
             ...patch,
+            readingStatus: patch.readingStatus ?? base.readingStatus ?? 'unread',
+            collectionIds: patch.collectionIds ?? base.collectionIds ?? [],
             updatedAt: now,
-            stateDirty: existing ? (existing.stateDirty || stateChanged) : stateChanged,
+            stateUpdatedAt: stateChanged ? Math.max(now, bookStateTime(base) + 1) : bookStateTime(base),
+            stateDirty: base.stateDirty || stateChanged,
         };
         await reqToPromise(s[STORES.BOOK_META].put(next));
         return next;
@@ -774,6 +817,7 @@ export async function softDeleteCollection(id: string): Promise<void> {
                     s[STORES.BOOK_META].put({
                         ...meta,
                         collectionIds: meta.collectionIds.filter(cid => cid !== id),
+                        stateUpdatedAt: Math.max(now, bookStateTime(meta) + 1),
                         updatedAt: now,
                         stateDirty: true,
                     }),
@@ -815,8 +859,12 @@ export async function listReadingSessions(): Promise<ReadingSessionRecord[]> {
 }
 
 export async function addReadingSession(session: ReadingSessionRecord): Promise<void> {
+    await addReadingSessions([session]);
+}
+
+export async function addReadingSessions(sessions: ReadingSessionRecord[]): Promise<void> {
     await runTx(STORES.READING_SESSIONS, 'readwrite', async s => {
-        await reqToPromise(s[STORES.READING_SESSIONS].put(session));
+        await Promise.all(sessions.map(session => reqToPromise(s[STORES.READING_SESSIONS].put(session))));
     });
 }
 
@@ -832,6 +880,16 @@ export async function getKv<T>(key: string): Promise<T | undefined> {
 export async function setKv<T>(key: string, value: T): Promise<void> {
     await runTx(STORES.KV_SETTINGS, 'readwrite', async s => {
         await reqToPromise(s[STORES.KV_SETTINGS].put({ key, value }));
+    });
+}
+
+// A completed request must not recreate a deleted setting or overwrite a newer one.
+export async function updateKvIfUnchanged<T extends object>(key: string, expected: T, value: T): Promise<void> {
+    await runTx(STORES.KV_SETTINGS, 'readwrite', async s => {
+        const store = s[STORES.KV_SETTINGS];
+        const row = (await reqToPromise(store.get(key))) as KvEntry<T> | undefined;
+        if (!row || JSON.stringify(row.value) !== JSON.stringify(expected)) return;
+        await reqToPromise(store.put({ key, value }));
     });
 }
 
@@ -861,8 +919,8 @@ export async function saveImportedFonts(fonts: ImportedFont[]): Promise<void> {
     await setKv('imported_fonts', fonts);
 }
 
-export async function getSyncedBookStates(): Promise<Record<BookId, WireBookState>> {
-    return (await getKv<Record<BookId, WireBookState>>(SYNCED_BOOK_STATES_KV)) ?? {};
+export async function getSyncedBookStates(): Promise<Record<BookId, StoredBookState>> {
+    return (await getKv<Record<BookId, StoredBookState>>(SYNCED_BOOK_STATES_KV)) ?? {};
 }
 
 export async function getOrCreateDeviceId(): Promise<string> {
@@ -978,12 +1036,7 @@ export async function collectDirtySyncBatch(): Promise<{
                     updated_at: c.updatedAt,
                     deleted_at: c.deletedAt,
                 })),
-                book_states: metas.map(m => ({
-                    book_key: m.id,
-                    reading_status: m.readingStatus,
-                    collection_ids: m.collectionIds,
-                    updated_at: m.updatedAt,
-                })),
+                book_states: metas.map(bookStateForWire),
                 reading_progress: prog.map(p => ({
                     book_key: p.bookId,
                     locator: p.locator,
@@ -1048,7 +1101,7 @@ export async function collectDirtySyncBatch(): Promise<{
 
             const sentSnapshotTimestamps: SentSyncTimestamps = {
                 collections: Object.fromEntries(cols.map(c => [c.id, c.updatedAt])),
-                bookStates: Object.fromEntries(metas.map(m => [m.id, m.updatedAt])),
+                bookStates: Object.fromEntries(metas.map(m => [m.id, bookStateTime(m)])),
                 progress: Object.fromEntries(prog.map(p => [p.bookId, p.updatedAt])),
                 annotations: Object.fromEntries(anns.map(a => [a.id, a.updatedAt])),
                 sessions: Object.fromEntries(sess.map(r => [r.id, r.durationSec])),
@@ -1086,12 +1139,6 @@ export async function applySyncDelta(
                 const cur = (await reqToPromise(s[STORES.COLLECTIONS].get(cid))) as CollectionRecord | undefined;
                 if (cur && cur.updatedAt <= (sentSnapshotTimestamps.collections[cid] ?? Infinity)) {
                     await reqToPromise(s[STORES.COLLECTIONS].put({ ...cur, dirty: false }));
-                }
-            }
-            for (const bid of sentDirtyKeys.bookStateIds) {
-                const cur = (await reqToPromise(s[STORES.BOOK_META].get(bid))) as BookMeta | undefined;
-                if (cur && cur.updatedAt <= (sentSnapshotTimestamps.bookStates[bid] ?? Infinity)) {
-                    await reqToPromise(s[STORES.BOOK_META].put({ ...cur, stateDirty: false }));
                 }
             }
             for (const bid of sentDirtyKeys.progressIds) {
@@ -1142,27 +1189,41 @@ export async function applySyncDelta(
                 }
             }
 
-            if ((deltas.book_states ?? []).length > 0) {
+            if (sentDirtyKeys.bookStateIds.length || deltas.book_states?.length) {
                 const syncedRow = (await reqToPromise(
                     s[STORES.KV_SETTINGS].get(SYNCED_BOOK_STATES_KV),
                 )) as KvEntry<Record<BookId, WireBookState>> | undefined;
-                const syncedMap: Record<BookId, WireBookState> = { ...(syncedRow?.value ?? {}) };
+                const syncedMap: Record<BookId, StoredBookState> = { ...(syncedRow?.value ?? {}) };
 
-                for (const remoteState of deltas.book_states) {
-                    const prevSynced = syncedMap[remoteState.book_key];
-                    if (!prevSynced || remoteState.updated_at >= prevSynced.updated_at) {
-                        syncedMap[remoteState.book_key] = remoteState;
+                // Successful writes may have no delta echo. Remember the accepted state
+                // for re-imports, without clearing a newer edit made during the request.
+                for (const bid of sentDirtyKeys.bookStateIds) {
+                    const cur = await reqToPromise<BookMeta | undefined>(s[STORES.BOOK_META].get(bid));
+                    if (!cur || bookStateTime(cur) !== sentSnapshotTimestamps.bookStates[bid]) continue;
+                    const accepted = bookStateForWire(cur);
+                    if (!syncedMap[bid] || accepted.updated_at >= syncedMap[bid].updated_at) {
+                        syncedMap[bid] = accepted;
                     }
+                    await reqToPromise(s[STORES.BOOK_META].put({
+                        ...cur, stateDirty: false, stateUpdatedAt: accepted.updated_at,
+                    }));
+                }
+
+                for (const remoteState of deltas.book_states ?? []) {
+                    const prevSynced = syncedMap[remoteState.book_key];
+                    if (prevSynced && remoteState.updated_at < prevSynced.updated_at) continue;
+                    syncedMap[remoteState.book_key] = remoteState;
                     const cur = (await reqToPromise(
                         s[STORES.BOOK_META].get(remoteState.book_key),
                     )) as BookMeta | undefined;
-                    if (cur && remoteState.updated_at >= cur.updatedAt) {
+                    if (cur && remoteState.updated_at >= bookStateTime(cur)) {
                         await reqToPromise(
                             s[STORES.BOOK_META].put({
                                 ...cur,
                                 readingStatus: remoteState.reading_status,
                                 collectionIds: remoteState.collection_ids,
-                                updatedAt: remoteState.updated_at,
+                                updatedAt: Math.max(cur.updatedAt, remoteState.updated_at),
+                                stateUpdatedAt: remoteState.updated_at,
                                 stateDirty: false,
                             }),
                         );

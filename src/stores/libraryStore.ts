@@ -12,9 +12,9 @@ import type {
     RemoteSourceRef,
     UnifiedBookItem,
     UploadTask,
-    WireBookState,
     WorkspaceTab,
 } from '../types/index.ts';
+import { bookStateTime, type StoredBookState } from '../storage/bookState.ts';
 import { providerRegistry } from '../providers/registry.ts';
 import { ProtocolApiError, type ExistingHashMatch } from '../providers/types.ts';
 import {
@@ -68,7 +68,7 @@ export interface LibraryState {
     librarySubFilter: string;
     localMetas: BookMeta[];
     remoteCatalogs: Record<string, RemoteCatalogSlice>;
-    syncedBookStates: Record<BookId, WireBookState>;
+    syncedBookStates: Record<BookId, StoredBookState>;
     progressMap: Record<BookId, ReadingProgressRecord>;
     collections: CollectionRecord[];
     uploadQueue: UploadTask[];
@@ -181,10 +181,10 @@ export function computeUnifiedBooks(
         const syncedState = state.syncedBookStates[id];
 
         const useLocalState = Boolean(
-            local && (!syncedState || local.stateDirty || local.updatedAt >= syncedState.updated_at),
+            local && (!syncedState || local.stateDirty || bookStateTime(local) >= syncedState.updated_at),
         );
         const readingStatus: ReadingStatus = useLocalState
-            ? local!.readingStatus
+            ? (local!.readingStatus ?? syncedState?.reading_status ?? 'unread')
             : (syncedState?.reading_status ?? local?.readingStatus ?? 'unread');
         const collectionIds = useLocalState
             ? local!.collectionIds
@@ -855,6 +855,8 @@ export async function updateBookMetadataAndState(
                       format: primary.book.format,
                       size: primary.book.size,
                       pageCount: primary.book.page_count ?? undefined,
+                      stateUpdatedAt: syncedState?.updated_at ?? 0,
+                      stateDirty: syncedState?.pendingRestore,
                       readingStatus: syncedState?.reading_status ?? 'unread',
                       collectionIds: syncedState?.collection_ids ?? [],
                       tags: primary.book.tags,
@@ -913,6 +915,8 @@ export async function updateBookCustomCover(
                   format: primary.book.format,
                   size: primary.book.size,
                   pageCount: primary.book.page_count ?? undefined,
+                  stateUpdatedAt: syncedState?.updated_at ?? 0,
+                  stateDirty: syncedState?.pendingRestore,
                   readingStatus: syncedState?.reading_status ?? 'unread',
                   collectionIds: syncedState?.collection_ids ?? [],
                   tags: primary.book.tags,
@@ -961,8 +965,9 @@ export async function batchUpdateLibraryBooks(
         await updateLocalBookState(
             bookId,
             {
-                readingStatus: patch.readingStatus,
-                collectionIds: nextCols,
+                ...(patch.readingStatus !== undefined ? { readingStatus: patch.readingStatus } : {}),
+                ...(patch.addCollectionIds?.length || patch.removeCollectionIds?.length
+                    ? { collectionIds: nextCols } : {}),
             },
             primary
                 ? {
@@ -973,6 +978,7 @@ export async function batchUpdateLibraryBooks(
                       description: primary.book.description,
                       format: primary.book.format,
                       size: primary.book.size,
+                      stateUpdatedAt: state.syncedBookStates[bookId]?.updated_at ?? 0,
                       readingStatus: item.readingStatus,
                       collectionIds: item.collectionIds,
                       tags: primary.book.tags,
@@ -1116,6 +1122,8 @@ export async function addRemoteBookToShelf(bookId: BookId): Promise<void> {
               format: primary.book.format,
               size: primary.book.size,
               pageCount: primary.book.page_count ?? undefined,
+              stateUpdatedAt: syncedState?.updated_at ?? 0,
+              stateDirty: syncedState?.pendingRestore,
               readingStatus: syncedState?.reading_status ?? 'unread',
               collectionIds: syncedState?.collection_ids ?? [],
               tags: primary.book.tags,
@@ -1149,6 +1157,8 @@ export async function removeRemoteBookFromShelf(bookId: BookId): Promise<void> {
                 format: primary.book.format,
                 size: primary.book.size,
                 pageCount: primary.book.page_count ?? undefined,
+                stateUpdatedAt: syncedState?.updated_at ?? 0,
+                stateDirty: syncedState?.pendingRestore,
                 readingStatus: syncedState?.reading_status ?? 'unread',
                 collectionIds: syncedState?.collection_ids ?? [],
                 tags: primary.book.tags,

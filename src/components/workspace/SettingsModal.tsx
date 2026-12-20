@@ -72,6 +72,7 @@ import { formatBytes } from '../../utils/format.ts';
 import { ReaderDisplaySettingsPanel } from '../reader/ReaderDisplaySettingsPanel.tsx';
 import { Badge } from '../ui/Badge.tsx';
 import { Button } from '../ui/Button.tsx';
+import { useDialogLayer } from '../ui/useDialogLayer.ts';
 import { ConfirmDialog } from '../ui/ConfirmDialog.tsx';
 import {
     IconBookOpen,
@@ -308,18 +309,7 @@ function SettingsModalInner({
     const backupInputRef = useRef<HTMLInputElement | null>(null);
     const contentScrollRef = useRef<HTMLDivElement | null>(null);
 
-    // Close on Escape when open and no child confirm dialog is open
-    useEffect(() => {
-        if (!open) return;
-        const onKey = (e: KeyboardEvent) => {
-            if (e.key === 'Escape' && !removeTarget && !confirmClearCache) {
-                if (e.defaultPrevented) return;
-                onClose();
-            }
-        };
-        window.addEventListener('keydown', onKey);
-        return () => window.removeEventListener('keydown', onKey);
-    }, [open, onClose, removeTarget, confirmClearCache]);
+    const dialog = useDialogLayer(open, onClose);
 
     // Scroll content pane back to top and center active mobile tab on category switch
     useEffect(() => {
@@ -735,6 +725,7 @@ function SettingsModalInner({
             const res = await evictSyncedCloudCaches(remoteBookIds);
             await hydrateLocalLibrary();
             await refreshStorageSummary();
+            setConfirmClearCache(false);
             pushToast(
                 t('settings.clearCloudCacheDone', {
                     count: res.evictedCount,
@@ -746,7 +737,6 @@ function SettingsModalInner({
             pushToast(describeError(err, 'Cache cleanup failed'), 'error');
         } finally {
             setBusy(false);
-            setConfirmClearCache(false);
         }
     };
 
@@ -1396,6 +1386,9 @@ function SettingsModalInner({
                 className="or-settings-backdrop fixed inset-0 z-40 bg-[var(--bg-overlay)] pointer-events-none"
             />
             <div
+                ref={dialog}
+                tabIndex={-1}
+                inert={!open}
                 role="dialog"
                 aria-modal="true"
                 aria-label={t('settings.title')}
@@ -2170,9 +2163,9 @@ function SettingsModalInner({
                     setBusy(true);
                     try {
                         await removeBookSource(removeTarget.id);
+                        setRemoveTarget(null);
                     } finally {
                         setBusy(false);
-                        setRemoveTarget(null);
                     }
                 }}
             />
@@ -2186,7 +2179,7 @@ function SettingsModalInner({
                 })}
                 busy={busy}
                 onCancel={() => setConfirmClearCache(false)}
-                onConfirm={() => void handleClearCloudCaches()}
+                onConfirm={handleClearCloudCaches}
             />
         </>
     );

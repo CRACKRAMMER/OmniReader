@@ -13,7 +13,7 @@
   </p>
 </div>
 
-**OmniReader** is a cross-platform, local-first e-book reader built with **React**, **TypeScript**, and **Tauri 2**, covering **Web PWA**, **macOS**, **Windows**, **Linux**, and **Android**. It works 100% offline out of the box with fast local storage and optionally connects to any **Open Book Library Protocol (OBLP v1)** server such as [OmniVault](https://github.com/CRACKRAMMER/OmniVault) for multi-library browsing and cross-device reading sync.
+**OmniReader** is a cross-platform, local-first e-book reader built with **React**, **TypeScript**, and **Tauri 2**, covering **Web PWA**, **macOS**, **Windows**, **Linux**, and **Android**. It stores books locally for offline reading and optionally connects to any **Open Book Library Protocol (OBLP v1)** server such as [OmniVault](https://github.com/CRACKRAMMER/OmniVault) for multi-library browsing and cross-device reading sync.
 
 ## Screenshots
 
@@ -92,7 +92,7 @@ Download pre-built installers, signed Android APKs, and Web PWA bundles with `SH
 | **EPUB** | Sandboxed `<iframe sandbox="allow-same-origin">` with strict CSP, DOMPurify sanitization, raw `Blob` assets & adaptive light/sepia/dark themes |
 | **PDF** | Offline PDF.js v6 runtime (bundled cMaps, standard fonts, WASM), virtualized scroll & dual spread, adaptive page theming & normalized highlights |
 
-- **100% Standalone Local-First**: Instant offline book opening with bounded in-memory hot cache, 4-color highlights, notes hub, collections, reading statistics, custom fonts/CSS, desktop right-click & mobile long-press context menus, and `scroll` / `single-page` / `dual-spread` layouts.
+- **100% Standalone Local-First**: Instant offline book opening with bounded in-memory hot cache, 4-color highlights, a notes hub with filtered Markdown preview and export, collections, reading statistics, custom fonts/CSS, desktop right-click & mobile long-press context menus, and `scroll` / `single-page` / `dual-spread` layouts.
 - **Open Book Library Protocol (OBLP v1)**: Optionally pair one or more self-hosted libraries (such as [OmniVault](https://github.com/CRACKRAMMER/OmniVault)) with SHA-256 download verification, per-library opt-in uploads, and cross-device reading-state sync. Ships with **no hardcoded remote library URL**.
 - **Pluggable Authentication & Cloud Backup**: Supports `oauth2_pkce` (Web `/auth/callback`, Desktop `127.0.0.1:14290` loopback, Android `omnireader://auth/callback`), `pairing_token`, `bearer_token`, plus optional WebDAV and Google Drive sync.
 
@@ -129,6 +129,10 @@ npm run android:build
 ```
 
 For static hosting (Cloudflare Workers Static Assets, Nginx, Caddy), serve `dist/` with SPA fallback to `/index.html` (required for `/auth/callback` OAuth2 PKCE redirects). Optionally pre-fill a server hint in the "Add Book Source" wizard at build time via `VITE_DEFAULT_SOURCE_URL=https://library.example.com npm run build`.
+
+Serve the original build files at the origin root over HTTPS. On first use, keep the PWA online until the service worker finishes caching the app, all four readers and PDF fonts. Close all open tabs of the old version to activate a downloaded update. Clearing site data removes offline access and local books.
+
+On Linux, `npm run package:local` puts verified packages and checksums in `releases/`. Partial builds such as `SKIP_WEB=1 SKIP_DESKTOP=1 npm run package:local` use `releases/vX.Y.Z/` and keep the last full release intact. The script needs `flock` from util-linux.
 
 ## Documentation
 

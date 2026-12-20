@@ -1,3 +1,4 @@
+import { bookStateTime } from '../storage/bookState.ts';
 import { bytesToHex } from '@noble/hashes/utils.js';
 import type {
     BookFormat,
@@ -12,7 +13,7 @@ import {
     getBookMeta,
     getSyncedBookStates,
     ORIGINAL_BOOK_RESOURCE_PATH,
-    putBookMeta,
+    patchExistingBook,
     saveBookBundle,
 } from '../storage/repositories.ts';
 import { extractMarkdownTocFromBlocks, parseMarkdownBlocks } from '../utils/markdownBlocks.ts';
@@ -43,14 +44,12 @@ function scheduleBackgroundPdfCover(
             const { generatePdfCoverBlob } = await import('./pdfCover.ts');
             const generated = await generatePdfCoverBlob(pdfBytes);
             if (!generated) return;
-            const latest = await getBookMeta(bookId);
-            if (!latest) return;
-            const nextMeta: BookMeta = {
+            const nextMeta = await patchExistingBook(bookId, latest => ({
                 ...latest,
                 pageCount: latest.pageCount ?? generated.pageCount,
                 coverBlob: latest.coverBlob ?? generated.blob,
-            };
-            await putBookMeta(nextMeta);
+            }));
+            if (!nextMeta) return;
             for (const fn of pdfCoverReadyListeners) {
                 fn(bookId, nextMeta.coverBlob!, nextMeta.pageCount ?? generated.pageCount);
             }
@@ -169,6 +168,7 @@ async function buildBundleFromParsedBytes(params: {
         getSyncedBookStates(),
     ]);
     const syncedState = syncedStates[params.id];
+    const useSynced = syncedState && (!existing || syncedState.updated_at > bookStateTime(existing));
     const now = Date.now();
 
     let title = params.remoteBook?.title || existing?.title || stripExtensionTitle(params.filename);
@@ -261,8 +261,9 @@ async function buildBundleFromParsedBytes(params: {
         hasLocalPayload: true,
         onShelf: existing?.onShelf ?? true,
         coverBlob,
-        readingStatus: existing?.readingStatus ?? syncedState?.reading_status ?? 'unread',
-        collectionIds: existing?.collectionIds ?? syncedState?.collection_ids ?? [],
+        readingStatus: useSynced ? syncedState.reading_status : existing?.readingStatus ?? 'unread',
+        collectionIds: useSynced ? syncedState.collection_ids : existing?.collectionIds ?? [],
+        stateUpdatedAt: useSynced ? syncedState.updated_at : existing ? bookStateTime(existing) : 0,
         tags: params.remoteBook?.tags ?? existing?.tags ?? [],
         addedAt: existing?.addedAt ?? now,
         lastOpenedAt: existing?.lastOpenedAt ?? (params.isNewImport ? now : 0),
@@ -272,7 +273,7 @@ async function buildBundleFromParsedBytes(params: {
             syncedState?.updated_at ?? 0,
             now,
         ),
-        stateDirty: existing?.stateDirty ?? false,
+        stateDirty: useSynced ? Boolean(syncedState.pendingRestore) : existing?.stateDirty ?? false,
     };
 
     return { meta, payload, resources };

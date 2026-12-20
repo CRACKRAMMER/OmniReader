@@ -1,3 +1,4 @@
+import { translate } from '../i18n/index.ts';
 import type {
     AuthMeResponse,
     BookSourceAuthScope,
@@ -882,6 +883,7 @@ export async function syncNow(options: { refreshCatalog?: boolean } = {}): Promi
             let lastServerTime = Date.now();
             let lastCatalogVersion = prevCatalogVersion;
             let anyRemoteStateDelta = false;
+            let incomplete = false;
 
             while (page < MAX_SYNC_PAGES) {
                 const isFirstPage = page === 0;
@@ -894,6 +896,11 @@ export async function syncNow(options: { refreshCatalog?: boolean } = {}): Promi
                     limit: DEFAULT_SYNC_PAGE_LIMIT,
                     changes: batch ? batch.payload : {},
                 });
+
+                if (res.has_more && !(res.head_seq > cursor)) {
+                    incomplete = true;
+                    break;
+                }
 
                 const deltaResult = await applySyncDelta(
                     syncSourceId,
@@ -916,7 +923,6 @@ export async function syncNow(options: { refreshCatalog?: boolean } = {}): Promi
                     anyRemoteStateDelta = true;
                 }
 
-                const prevCursor = cursor;
                 cursor = res.head_seq;
                 lastServerTime = res.server_time;
                 if (res.catalog_version) {
@@ -924,9 +930,8 @@ export async function syncNow(options: { refreshCatalog?: boolean } = {}): Promi
                 }
                 page++;
 
-                if (!res.has_more || (cursor === prevCursor && page > 1)) {
-                    break;
-                }
+                incomplete = Boolean(res.has_more);
+                if (!incomplete) break;
             }
 
             await Promise.all([hydrateLocalLibrary(), refreshReaderAnnotationsAndPrefs()]);
@@ -944,6 +949,12 @@ export async function syncNow(options: { refreshCatalog?: boolean } = {}): Promi
             await hydrateReadingStats();
 
             const pendingCount = await countPendingSyncItems();
+            if (incomplete) {
+                if (syncStore.getState().activeSyncSourceId === syncSourceId) {
+                    syncStore.setState({ lastSeq: cursor, pendingCount });
+                }
+                throw new Error(translate(readerStore.getState().preferences.locale, 'sync.incomplete'));
+            }
             if (syncStore.getState().activeSyncSourceId === syncSourceId) {
                 syncStore.setState({
                     syncing: false,

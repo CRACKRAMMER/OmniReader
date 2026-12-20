@@ -338,3 +338,48 @@ test('syncNow paginates through has_more=true until drained and persists final c
     assert.ok(cols.some(c => c.id === 'col_page2'));
     providerRegistry.clearAll();
 });
+
+test('unfinished sync keeps the last good cursor and resumes without claiming success', async t => {
+    await clearDb();
+    const id = 'partial';
+    providerRegistry.clearAll();
+    t.after(() => providerRegistry.clearAll());
+    let stalled = false;
+    let done = false;
+    let calls = 0;
+    providerRegistry.register({
+        sourceId: id,
+        isAuthenticated: () => true,
+        dispose() {},
+        hasCapability: cap => cap === 'sync.state',
+        async sync({ since_seq, changes }) {
+            calls++;
+            if (calls > 1 && calls <= 100) assert.deepEqual(changes, {});
+            return {
+                head_seq: since_seq + (stalled ? 0 : 1),
+                has_more: !done,
+                server_time: 300,
+                deltas: { collections: [], reading_progress: [], annotations: [], book_states: [], reading_sessions: [] },
+            };
+        },
+    });
+    providerRegistry.setActiveSyncSourceId(id);
+    syncStore.setState({ activeSyncSourceId: id, deviceId: 'test', lastSyncAt: 100 });
+    await assert.rejects(syncNow(), /Sync incomplete|同步未完成/);
+    assert.equal(calls, 100);
+    assert.equal(await getSyncCursor(id), 100);
+    assert.equal(syncStore.getState().lastSeq, 100);
+    assert.equal(syncStore.getState().lastSyncAt, 100);
+    stalled = true;
+    await assert.rejects(syncNow(), /Sync incomplete|同步未完成/);
+    assert.equal(calls, 101);
+    assert.equal(await getSyncCursor(id), 100);
+    assert.equal(syncStore.getState().lastSyncAt, 100);
+    assert.ok(syncStore.getState().lastError);
+    stalled = false;
+    done = true;
+    await syncNow();
+    assert.equal(await getSyncCursor(id), 101);
+    assert.equal(syncStore.getState().lastSyncAt, 300);
+    assert.equal(syncStore.getState().lastError, null);
+});

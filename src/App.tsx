@@ -1,3 +1,4 @@
+import { handleBack } from '@crackrammer/prism-design-react';
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { ControlsProvider } from './components/ui/ControlsProvider.tsx';
 import { consumeSelectBack } from './components/ui/selectBack.ts';
@@ -147,23 +148,7 @@ export function App() {
             if (readerStore.getState().activeBookId) {
                 return;
             }
-            if (importOpen) {
-                handleSetImportOpen(false);
-                e.preventDefault();
-                return;
-            }
-            if (settingsOpen) {
-                setSettingsOpen(false);
-                e.preventDefault();
-                return;
-            }
-            if (collectionModal.open) {
-                setCollectionModal({ open: false, editing: null });
-                e.preventDefault();
-                return;
-            }
-            if (detailBookId) {
-                setDetailBookId(null);
+            if (handleBack()) {
                 e.preventDefault();
                 return;
             }
@@ -177,7 +162,7 @@ export function App() {
         return () => {
             window.removeEventListener('omnireader-back', onAndroidBack);
         };
-    }, [importOpen, settingsOpen, collectionModal.open, detailBookId]);
+    }, []);
 
     const fontFaceCss = useMemo(
         () => buildImportedFontFaceCss(importedFonts),

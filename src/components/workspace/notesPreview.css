@@ -1,0 +1,31 @@
+.notes-preview[data-pd-component='Markdown'] {
+    --pd-canvas: var(--bg-elevated);
+    --pd-surface: var(--bg-surface);
+    --pd-text: var(--text-primary);
+    --pd-border: var(--border-subtle);
+    --pd-accent: var(--accent);
+    font: inherit;
+    line-height: 1.65;
+    overflow-wrap: anywhere;
+}
+
+.notes-preview[data-pd-component='Markdown'] [data-tools] {
+    display: none;
+}
+
+.notes-preview [data-body] h1 {
+    font: bold 1.25rem/1.4 var(--font-serif);
+}
+
+.notes-preview [data-body] h2 {
+    margin-block-start: 1.25rem;
+    font-size: 0.875rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+}
+
+.notes-preview blockquote {
+    border-inline-start: 3px solid var(--accent);
+    padding-inline-start: 0.75rem;
+    margin-block: 0.75rem;
+}

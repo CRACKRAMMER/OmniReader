@@ -2,8 +2,7 @@ import {
     exportLocalBackupSnapshot,
     importLocalBackupSnapshot,
 } from '../../services/localBackup.ts';
-import { importBytesAsBook } from '../../services/bookImporter.ts';
-import { getOriginalBookBytes, listBookMetas } from '../../storage/repositories.ts';
+import { syncCloudBookFiles } from './cloudBookFiles.ts';
 import type { SourceCredentialEntry } from '../../types/index.ts';
 import {
     exchangeOAuthCode,
@@ -15,16 +14,11 @@ import {
 import { buildOAuthAuthorizeUrl, generatePkcePair, parseOAuthCallbackUrl } from '../auth/pkce.ts';
 import { isTauriRuntime } from '../runtime.ts';
 import type {
-    CloudBookIndexFile,
     CloudSyncResult,
     GoogleDriveSyncConfig,
 } from './cloudSyncTypes.ts';
-import { cloudHttpRequest, utf8ToBytes } from './nativeHttp.ts';
-import {
-    sanitizeCloudBookFilename,
-    sanitizeSnapshotForCloud,
-    sha256Hex,
-} from './webdavSync.ts';
+import { cloudHttpRequest, snapshotWriteHeaders, utf8ToBytes, verifyCloudSnapshot } from './nativeHttp.ts';
+import { sanitizeSnapshotForCloud } from './webdavSync.ts';
 
 const GOOGLE_AUTHORIZE_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -226,7 +220,7 @@ async function findDriveItem(
     const q = encodeURIComponent(clauses.join(' and '));
     const res = await cloudHttpRequest(
         {
-            url: `${GOOGLE_DRIVE_API}/files?q=${q}&fields=files(id,name)&pageSize=5`,
+            url: `${GOOGLE_DRIVE_API}/files?q=${q}&fields=files(id),nextPageToken,incompleteSearch&pageSize=5`,
             method: 'GET',
             headers: { Authorization: `Bearer ${accessToken}` },
         },
@@ -235,8 +229,20 @@ async function findDriveItem(
     if (!res.ok) {
         throw new Error(`Google Drive search failed (HTTP ${res.status})`);
     }
-    const parsed = JSON.parse(res.text()) as { files?: Array<{ id: string }> };
-    return parsed.files?.[0]?.id ?? null;
+    const parsed = JSON.parse(res.text()) as {
+        files?: Array<{ id: string }>;
+        incompleteSearch?: boolean;
+        nextPageToken?: string;
+    };
+    if (parsed.incompleteSearch || parsed.nextPageToken || !Array.isArray(parsed.files)) {
+        throw new Error('Google Drive search is incomplete. Retry before syncing.');
+    }
+    if (parsed.files.length === 0) return null;
+    const id = parsed.files[0]?.id;
+    if (parsed.files.length !== 1 || typeof id !== 'string' || !id) {
+        throw new Error(`Ambiguous Google Drive results for "${name}". Check for duplicates before syncing.`);
+    }
+    return id;
 }
 
 async function ensureDriveFolder(
@@ -270,6 +276,9 @@ async function ensureDriveFolder(
         throw new Error(`Failed to create Google Drive folder "${name}" (HTTP ${res.status})`);
     }
     const parsed = JSON.parse(res.text()) as { id: string };
+    if (!parsed.id || await findDriveItem(accessToken, name, { parentId, folder: true }, fetchImpl) !== parsed.id) {
+        throw new Error('Google Drive folder changed during sync. Retry to merge the latest changes.');
+    }
     return parsed.id;
 }
 
@@ -277,7 +286,7 @@ async function downloadDriveFile(
     accessToken: string,
     fileId: string,
     fetchImpl?: typeof fetch,
-): Promise<Uint8Array> {
+) {
     const res = await cloudHttpRequest(
         {
             url: `${GOOGLE_DRIVE_API}/files/${encodeURIComponent(fileId)}?alt=media`,
@@ -290,7 +299,7 @@ async function downloadDriveFile(
     if (!res.ok) {
         throw new Error(`Google Drive download failed (HTTP ${res.status})`);
     }
-    return res.bytes;
+    return res;
 }
 
 function buildMultipartRelatedBody(
@@ -316,6 +325,7 @@ async function upsertDriveFile(
     accessToken: string,
     params: {
         existingId?: string | null;
+        conditions?: Record<string, string>;
         name: string;
         parentId: string;
         mimeType: string;
@@ -331,6 +341,7 @@ async function upsertDriveFile(
                 headers: {
                     Authorization: `Bearer ${accessToken}`,
                     'Content-Type': params.mimeType,
+                    ...params.conditions,
                 },
                 body: params.bytes,
                 timeoutMs: 120_000,
@@ -395,10 +406,32 @@ export async function syncWithGoogleDrive(params: {
         { parentId: rootFolderId },
         params.fetchImpl,
     );
-    if (stateFileId) {
-        const bytes = await downloadDriveFile(accessToken, stateFileId, params.fetchImpl);
-        const text = new TextDecoder().decode(bytes);
-        const parsed: unknown = JSON.parse(text);
+    const readFile = (id: string) => downloadDriveFile(accessToken, id, params.fetchImpl);
+    const writeJson = async (
+        name: string, parentId: string, existingId: string | null,
+        original: Awaited<ReturnType<typeof readFile>> | null, text: string,
+    ) => {
+        const lookup = () => findDriveItem(accessToken, name, { parentId }, params.fetchImpl);
+        if (!existingId && await lookup()) {
+            throw new Error('Google Drive file created during sync. Retry to merge the latest changes.');
+        }
+        const conditions = existingId && original
+            ? await snapshotWriteHeaders(original, () => readFile(existingId))
+            : undefined;
+        const id = await upsertDriveFile(accessToken, {
+            name, parentId, existingId, conditions,
+            mimeType: 'application/json',
+            bytes: utf8ToBytes(text),
+        }, params.fetchImpl);
+        // Drive permits duplicate names, including two concurrent first writes.
+        if (!id || await lookup() !== id) {
+            throw new Error('Google Drive file changed during sync. Retry to merge the latest changes.');
+        }
+        await verifyCloudSnapshot(text, () => readFile(id));
+    };
+    const stateFile = stateFileId ? await readFile(stateFileId) : null;
+    if (stateFile) {
+        const parsed: unknown = JSON.parse(stateFile.text());
         const merged = await importLocalBackupSnapshot(parsed);
         collectionsMerged = merged.collectionsMerged;
         progressMerged = merged.progressMerged;
@@ -407,17 +440,7 @@ export async function syncWithGoogleDrive(params: {
     }
 
     const snapshot = sanitizeSnapshotForCloud(await exportLocalBackupSnapshot());
-    await upsertDriveFile(
-        accessToken,
-        {
-            existingId: stateFileId,
-            name: 'sync-state-v1.json',
-            parentId: rootFolderId,
-            mimeType: 'application/json',
-            bytes: utf8ToBytes(JSON.stringify(snapshot, null, 2)),
-        },
-        params.fetchImpl,
-    );
+    await writeJson('sync-state-v1.json', rootFolderId, stateFileId, stateFile, JSON.stringify(snapshot, null, 2));
 
     let uploadedBooks = 0;
     let downloadedBooks = 0;
@@ -435,103 +458,28 @@ export async function syncWithGoogleDrive(params: {
             { parentId: booksFolderId },
             params.fetchImpl,
         );
-        let remoteIndex: CloudBookIndexFile = {
-            schema_version: 1,
-            updated_at: Date.now(),
-            books: {},
-        };
-        if (indexFileId) {
-            // Keep transport/HTTP download errors outside JSON-parse fallback so transient errors never wipe remoteIndex
-            const raw = await downloadDriveFile(accessToken, indexFileId, params.fetchImpl);
-            try {
-                const parsed = JSON.parse(new TextDecoder().decode(raw)) as CloudBookIndexFile;
-                if (parsed?.books && typeof parsed.books === 'object') {
-                    remoteIndex = parsed;
-                }
-            } catch {
-                // Ignore corrupt index JSON
-            }
-        }
-
-        const localMetas = await listBookMetas();
-        const localByHash = new Map(
-            localMetas.filter(m => m.hasLocalPayload && m.contentHash).map(m => [m.contentHash, m]),
-        );
-
-        let indexChanged = false;
-        try {
-            for (const [hash, meta] of localByHash.entries()) {
-                if (remoteIndex.books[hash]) continue;
-                const orig = await getOriginalBookBytes(meta.id);
-                if (!orig) continue;
-                const remoteName = `${hash}.${meta.format}`;
-                const driveFileId = await upsertDriveFile(
-                    accessToken,
-                    {
-                        name: remoteName,
-                        parentId: booksFolderId,
-                        mimeType: orig.mime || 'application/octet-stream',
-                        bytes: orig.bytes,
-                    },
-                    params.fetchImpl,
+        const indexFile = indexFileId ? await readFile(indexFileId) : null;
+        ({ uploadedBooks, downloadedBooks } = await syncCloudBookFiles({
+            indexText: indexFile?.text() ?? null,
+            async upload(remoteName, original) {
+                const id = await upsertDriveFile(accessToken, {
+                    name: remoteName,
+                    parentId: booksFolderId,
+                    mimeType: original.mime || 'application/octet-stream',
+                    bytes: original.bytes,
+                }, params.fetchImpl);
+                if (!id) throw new Error('Google Drive book upload did not return an ID');
+                return id;
+            },
+            async download(entry) {
+                const id = entry.driveFileId ?? await findDriveItem(
+                    accessToken, entry.remoteName, { parentId: booksFolderId }, params.fetchImpl,
                 );
-                remoteIndex.books[hash] = {
-                    bookId: meta.id,
-                    contentHash: hash,
-                    format: meta.format,
-                    filename: meta.filename,
-                    title: meta.title,
-                    size: orig.bytes.byteLength,
-                    updatedAt: meta.updatedAt,
-                    remoteName,
-                    driveFileId,
-                };
-                uploadedBooks++;
-                indexChanged = true;
-            }
-
-            for (const [hash, entry] of Object.entries(remoteIndex.books)) {
-                if (localByHash.has(hash)) continue;
-                const fid =
-                    entry.driveFileId ??
-                    (await findDriveItem(
-                        accessToken,
-                        entry.remoteName,
-                        { parentId: booksFolderId },
-                        params.fetchImpl,
-                    ));
-                if (!fid) continue;
-                const bytes = await downloadDriveFile(accessToken, fid, params.fetchImpl);
-                if (bytes.byteLength > 0) {
-                    const expectedHash = (entry.contentHash || hash || '').trim().toLowerCase();
-                    if (!/^[a-f0-9]{64}$/.test(expectedHash) || sha256Hex(bytes) !== expectedHash) {
-                        continue;
-                    }
-                    const safeFilename = sanitizeCloudBookFilename(entry.filename, entry.format);
-                    try {
-                        await importBytesAsBook(bytes, safeFilename);
-                        downloadedBooks++;
-                    } catch {
-                        // Skip corrupted/unparseable book without miscounting download
-                    }
-                }
-            }
-        } finally {
-            if (indexChanged) {
-                remoteIndex.updated_at = Date.now();
-                await upsertDriveFile(
-                    accessToken,
-                    {
-                        existingId: indexFileId,
-                        name: 'index.json',
-                        parentId: booksFolderId,
-                        mimeType: 'application/json',
-                        bytes: utf8ToBytes(JSON.stringify(remoteIndex, null, 2)),
-                    },
-                    params.fetchImpl,
-                );
-            }
-        }
+                if (!id) throw new Error('Google Drive book is missing');
+                return (await readFile(id)).bytes;
+            },
+            writeIndex: text => writeJson('index.json', booksFolderId, indexFileId, indexFile, text),
+        }));
     }
 
     return {

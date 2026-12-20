@@ -1373,6 +1373,27 @@ async function run() {
         await bmCard.locator('[data-testid^="note-editor-"]').fill('重要开篇书签');
         await bmCard.locator('[data-testid^="note-save-"]').click();
         await page.getByText('重要开篇书签').waitFor();
+        await page.getByTestId('notes-preview-md').click();
+        const preview = page.getByTestId('notes-preview-dialog');
+        await preview.locator('article').getByText('重要开篇书签', { exact: true }).waitFor();
+        assert.match(await preview.locator('article h2').first().innerText(), /Bookmark/);
+        assert.equal(await preview.locator('[data-tools]:visible').count(), 0);
+        const notesViewport = page.viewportSize();
+        await page.setViewportSize({ width: 360, height: 740 });
+        const exportPreview = preview.getByTestId('notes-preview-export');
+        // A normal click retries until a covering notification expires. Check the first hit directly.
+        assert.ok(await exportPreview.evaluate(button => {
+            const rect = button.getBoundingClientRect();
+            const target = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
+            return rect.bottom < window.innerHeight / 2 && button.contains(target);
+        }), 'Preview export must be reachable above mobile notifications');
+        const [notesDownload] = await Promise.all([page.waitForEvent('download'), exportPreview.click()]);
+        assert.equal(notesDownload.suggestedFilename(), 'omnireader-notes.md');
+        assert.match(await fs.readFile(await notesDownload.path(), 'utf8'), /重要开篇书签/);
+        await page.setViewportSize(notesViewport);
+        await page.keyboard.press('Escape');
+        await preview.waitFor({ state: 'hidden' });
+        assert.equal(await page.getByTestId('notes-preview-md').evaluate(el => el === document.activeElement), true);
         await page.getByTestId('nav-tab-desk').click();
 
         // 2. Mount Mock Public Read-Only OBLP Source (Bearer token) in Redesigned Categorized Settings Page

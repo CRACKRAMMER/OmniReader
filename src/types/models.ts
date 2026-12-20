@@ -177,6 +177,8 @@ export interface BookMeta {
     addedAt: number;
     lastOpenedAt: number;
     updatedAt: number;
+    /** Last reading status or collection edit, independent of file metadata. */
+    stateUpdatedAt?: number;
     stateDirty: boolean;
 }
 

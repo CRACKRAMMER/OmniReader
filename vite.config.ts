@@ -1,5 +1,7 @@
 import { defineConfig, type Plugin } from 'vite'
-import { readdirSync, readFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import react from '@vitejs/plugin-react'
 import tailwindcss from '@tailwindcss/vite'
@@ -24,6 +26,30 @@ function pdfAssets(): Plugin {
   }
 }
 
+// Hash the final build, including public icons and the non-fingerprinted PDF resources.
+function offlineShell(): Plugin {
+  return {
+    name: 'offline-shell',
+    apply: 'build',
+    writeBundle({ dir }, bundle) {
+      if (!dir) throw new Error('Offline shell requires a build directory')
+      const files = [
+        'index.html', 'manifest.webmanifest', 'favicon.svg', 'apple-touch-icon.png',
+        'icon-192.png', 'icon-512.png',
+        ...Object.keys(bundle).filter(name => /^(assets|pdfjs)\//.test(name) && !name.endsWith('.map')),
+      ]
+      const manifest = Object.fromEntries(files.sort().map(name => {
+        const hash = createHash('sha256').update(readFileSync(join(dir, name))).digest('base64')
+        return [name === 'index.html' ? '/' : `/${name}`, `sha256-${hash}`]
+      }))
+      const path = join(dir, 'sw.js')
+      const source = `const PRECACHE = ${JSON.stringify(manifest)};\n${readFileSync(path, 'utf8')}`
+      const version = createHash('sha256').update(source).digest('hex').slice(0, 16)
+      writeFileSync(path, `const CACHE_NAME = 'omnireader-shell-${version}';\n${source}`)
+    },
+  }
+}
+
 const pkgVersion = JSON.parse(
   readFileSync(fileURLToPath(new URL('./package.json', import.meta.url)), 'utf8')
 ).version as string
@@ -33,7 +59,7 @@ export default defineConfig({
   define: {
     __APP_VERSION__: JSON.stringify(pkgVersion),
   },
-  plugins: [react(), tailwindcss(), pdfAssets()],
+  plugins: [react(), tailwindcss(), pdfAssets(), offlineShell()],
 
   // Vite options tailored for Tauri development
   clearScreen: false,

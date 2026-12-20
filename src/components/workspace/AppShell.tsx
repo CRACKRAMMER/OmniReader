@@ -94,6 +94,7 @@ export function AppShell({
 
     const closeImport = () => {
         setImportOpen(false);
+        setUploadVisibility('private');
         setSelectedUploadSourceId(null);
         setSelectedUploadLibraryId(null);
     };
@@ -524,6 +525,7 @@ export function AppShell({
                                     value={effectiveUploadSourceId}
                                     onChange={val => {
                                         setSelectedUploadSourceId(val);
+                                        setUploadVisibility('private');
                                         setSelectedUploadLibraryId(null);
                                     }}
                                     ariaLabel={t('import.uploadTarget')}

@@ -128,3 +128,23 @@ test('switching books in the background starts the new book only when visible', 
     assert.deepEqual(await intervals(id), [[60, 65, 5]]);
     assert.deepEqual(await intervals(), [[0, 6, 6]]);
 });
+
+test('a delayed activity event banks the previous slice up to its idle deadline', async t => {
+    const { at, intervals } = reading(t);
+    at(150);
+    markReadingActivity();
+    at(160);
+    assert.deepEqual(await intervals(), [[0, 120, 120], [150, 160, 10]]);
+});
+
+test('crossing local midnight preserves the total and credits each calendar day', async t => {
+    const { at, intervals } = reading(t);
+    at(3, 'hidden');
+    const midnight = new Date(2026, 9, 4).getTime();
+    const offset = (midnight - epoch) / 1000;
+    at(offset - 25, 'visible');
+    at(offset + 5);
+    await intervals();
+    const sessions = (await listReadingSessions()).filter(s => s.bookId === t.name && s.endedAt >= midnight);
+    assert.deepEqual(sessions.map(s => [s.dateKey, s.durationSec]), [['2026-10-04', 5], ['2026-10-03', 25]]);
+});

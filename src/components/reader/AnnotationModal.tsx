@@ -1,5 +1,6 @@
 import { Form, Textarea } from '@crackrammer/prism-design-react';
-import { useState, type FormEvent } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
+import { pushToast } from '../../stores/toastStore.ts';
 import { useI18n } from '../../i18n/index.ts';
 import type { AnnotationRecord, HighlightColor } from '../../types/index.ts';
 import { Button } from '../ui/Button.tsx';
@@ -64,17 +65,29 @@ function AnnotationModalBody({
     onClose: () => void;
 }) {
     const { t } = useI18n();
-    const [color, setColor] = useState<HighlightColor | null>(initialColor ?? 'amber');
+    const bookmark = existing?.kind === 'bookmark';
+    const [color, setColor] = useState<HighlightColor | null>(bookmark ? initialColor : initialColor ?? 'amber');
     const [note, setNote] = useState(initialNote);
     const [busy, setBusy] = useState(false);
 
-    const handleSubmit = async (e: FormEvent) => {
-        e.preventDefault();
+    // Let the modal capture the invoking control before moving focus into the editor.
+    const noteRef = useRef<HTMLTextAreaElement>(null);
+    useLayoutEffect(() => {
+        noteRef.current?.focus({ preventScroll: true });
+    }, []);
+
+    const pending = useRef(false);
+    const submit = async (action: () => Promise<void>) => {
+        if (pending.current) return;
+        pending.current = true;
         setBusy(true);
         try {
-            await onSave(color, note);
+            await action();
             onClose();
+        } catch (error) {
+            pushToast(error instanceof Error ? error.message : t('common.actionFailed'), 'error');
         } finally {
+            pending.current = false;
             setBusy(false);
         }
     };
@@ -82,12 +95,19 @@ function AnnotationModalBody({
     return (
         <Modal
             open
+            busy={busy}
             onClose={onClose}
-            title={t('reader.editAnnotation')}
+            title={t(bookmark ? 'reader.editBookmark' : 'reader.editAnnotation')}
             maxWidthClass="max-w-md"
             testId="annotation-modal"
         >
-            <Form onSubmit={e => void handleSubmit(e)} className="flex flex-col gap-4">
+            <Form
+                onSubmit={e => {
+                    e.preventDefault();
+                    void submit(() => onSave(color, note));
+                }}
+                className="flex flex-col gap-4"
+            >
                 {quote ? (
                     <blockquote
                         className="pl-3 border-l-3 text-sm text-[var(--text-primary)] leading-relaxed m-0 max-h-32 overflow-y-auto"
@@ -100,12 +120,13 @@ function AnnotationModalBody({
                     </blockquote>
                 ) : null}
 
-                {existing?.kind !== 'bookmark' ? (
+                {!bookmark ? (
                     <div className="flex items-center gap-2">
                         {COLORS.map(item => (
                             <button
                                 key={item.key}
                                 type="button"
+                                disabled={busy}
                                 aria-label={item.key}
                                 onClick={() => setColor(item.key)}
                                 className={`w-6 h-6 rounded-full cursor-pointer transition-transform ${
@@ -121,10 +142,11 @@ function AnnotationModalBody({
 
                 <Textarea
                     rows={4}
-                    autoFocus
+                    ref={noteRef}
+                    readOnly={busy}
                     value={note}
                     onChange={e => setNote(e.target.value)}
-                    placeholder={t('notes.addOrEditNote')}
+                    placeholder={t(bookmark ? 'notes.bookmarkNotePlaceholder' : 'notes.addOrEditNote')}
                     data-testid="annotation-note-input"
                     className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 text-sm text-[var(--text-primary)] outline-none focus:border-[var(--accent)] resize-none"
                 />
@@ -135,18 +157,10 @@ function AnnotationModalBody({
                             variant="danger"
                             size="sm"
                             disabled={busy}
-                            onClick={async () => {
-                                setBusy(true);
-                                try {
-                                    await onDelete();
-                                    onClose();
-                                } finally {
-                                    setBusy(false);
-                                }
-                            }}
+                            onClick={() => void submit(onDelete)}
                             data-testid="annotation-delete-btn"
                         >
-                            {t('reader.deleteAnnotation')}
+                            {t(bookmark ? 'reader.deleteBookmark' : 'reader.deleteAnnotation')}
                         </Button>
                     ) : (
                         <span />

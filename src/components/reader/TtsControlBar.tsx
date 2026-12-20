@@ -27,9 +27,7 @@ export function TtsControlBar({
     chapterIndex,
     textScript,
     convertScript,
-    autoPlay = false,
     onChapterFinished,
-    onPlayingChange,
     onClose,
 }: {
     open: boolean;
@@ -37,9 +35,7 @@ export function TtsControlBar({
     chapterIndex: number;
     textScript: TextScriptMode;
     convertScript: (text: string) => string;
-    autoPlay?: boolean;
     onChapterFinished?: () => boolean;
-    onPlayingChange?: (playing: boolean) => void;
     onClose: () => void;
 }) {
     const { t } = useI18n();
@@ -58,7 +54,7 @@ export function TtsControlBar({
     }
 
     const runIdRef = useRef(0);
-    const autoStartedChapterRef = useRef<number | null>(null);
+    const pendingChapterRef = useRef<number | null>(null);
     const prevChapterRef = useRef<number>(chapterIndex);
     const onChapterFinishedRef = useRef(onChapterFinished);
     useEffect(() => {
@@ -94,15 +90,10 @@ export function TtsControlBar({
     }, [supported]);
 
     const stopSpeech = useCallback(() => {
+        pendingChapterRef.current = null;
         cancelBrowserSpeech();
         setStatus('idle');
     }, [cancelBrowserSpeech]);
-
-    // Notify parent when TTS is actively speaking (so volume keys yield to system volume)
-    useEffect(() => {
-        onPlayingChange?.(open && status === 'playing');
-        return () => onPlayingChange?.(false);
-    }, [open, status, onPlayingChange]);
 
     // Cancel browser speech cleanly on unmount
     useEffect(() => cancelBrowserSpeech, [cancelBrowserSpeech]);
@@ -125,9 +116,9 @@ export function TtsControlBar({
             const enqueue = (idx: number) => {
                 if (runIdRef.current !== runId) return;
                 if (idx >= segments.length) {
-                    if (onChapterFinishedRef.current?.()) {
-                        return;
-                    }
+                    pendingChapterRef.current = chapterIndex + 1;
+                    if (onChapterFinishedRef.current?.()) return;
+                    pendingChapterRef.current = null;
                     setStatus('idle');
                     setSegmentIdx(0);
                     return;
@@ -157,7 +148,7 @@ export function TtsControlBar({
 
             enqueue(clamped);
         },
-        [supported, segments, rate, selectedVoiceUri, voices, textScript],
+        [supported, segments, rate, selectedVoiceUri, voices, textScript, chapterIndex],
     );
 
     const speakFromRef = useRef(speakFrom);
@@ -165,32 +156,22 @@ export function TtsControlBar({
         speakFromRef.current = speakFrom;
     }, [speakFrom]);
 
-    // Cancel active browser speech when chapter changes while preserving rate & voice
+    // Only the immediate chapter transition requested by this playback can resume it.
     useEffect(() => {
         if (prevChapterRef.current === chapterIndex) return;
         prevChapterRef.current = chapterIndex;
-        autoStartedChapterRef.current = null;
+        const shouldResume = pendingChapterRef.current === chapterIndex;
+        pendingChapterRef.current = null;
         cancelBrowserSpeech();
-    }, [chapterIndex, cancelBrowserSpeech]);
+        if (!shouldResume) return;
 
-    // Auto-start playback when seamlessly advancing from previous chapter
-    // Uses speakFromRef so async browser voiceschanged updates never cancel the timer.
-    useEffect(() => {
-        if (
-            !open ||
-            !autoPlay ||
-            autoStartedChapterRef.current === chapterIndex ||
-            !supported ||
-            segments.length === 0
-        ) {
-            return;
-        }
+        // Stop and manual playback both invalidate this continuation during the delay.
+        const runId = runIdRef.current;
         const timer = setTimeout(() => {
-            autoStartedChapterRef.current = chapterIndex;
-            speakFromRef.current(0);
+            if (runIdRef.current === runId) speakFromRef.current(0);
         }, 120);
         return () => clearTimeout(timer);
-    }, [open, autoPlay, chapterIndex, supported, segments.length]);
+    }, [chapterIndex, cancelBrowserSpeech]);
 
     const handleTogglePlay = () => {
         if (!supported || segments.length === 0) return;

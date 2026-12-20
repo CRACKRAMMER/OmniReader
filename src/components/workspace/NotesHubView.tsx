@@ -1,5 +1,5 @@
 import { Button as IconButton, Card, Input, Segmented, Textarea } from '@crackrammer/prism-design-react';
-import { useMemo, useState } from 'react';
+import { lazy, Suspense, useMemo, useState } from 'react';
 import { useI18n } from '../../i18n/index.ts';
 import { useStore } from '../../stores/createStore.ts';
 import { computeUnifiedBooks, libraryStore } from '../../stores/libraryStore.ts';
@@ -19,7 +19,10 @@ import { Badge } from '../ui/Badge.tsx';
 import { Button } from '../ui/Button.tsx';
 import { ConfirmDialog } from '../ui/ConfirmDialog.tsx';
 import { IconBookmark, IconDownload, IconSearch, IconTrash } from '../ui/Icons.tsx';
+import { Modal } from '../ui/Modal.tsx';
 import { Select } from '../ui/Select.tsx';
+
+const NotesPreview = lazy(() => import('./NotesPreview.tsx'));
 
 const COLORS: Array<{ key: HighlightColor; css: string }> = [
     { key: 'amber', css: 'var(--hl-amber-solid)' },
@@ -33,6 +36,7 @@ export function NotesHubView() {
     const { allAnnotations } = useStore(readerStore);
     const lib = useStore(libraryStore);
 
+    const [preview, setPreview] = useState<string | null>(null);
     const [query, setQuery] = useState('');
     const [bookFilter, setBookFilter] = useState<string>('all');
     const [kindFilter, setKindFilter] = useState<'all' | 'bookmark' | 'highlight'>('all');
@@ -125,6 +129,17 @@ export function NotesHubView() {
                         variant="secondary"
                         size="sm"
                         disabled={filtered.length === 0}
+                        onClick={() => setPreview(formatNotesAsMarkdown(filtered, booksById))}
+                        aria-label={t('notes.previewMd')}
+                        data-testid="notes-preview-md"
+                    >
+                        <span className="sm:hidden">{t('notes.preview')}</span>
+                        <span className="hidden sm:inline">{t('notes.previewMd')}</span>
+                    </Button>
+                    <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={filtered.length === 0}
                         onClick={() =>
                             void handleExportNotes(
                                 'omnireader-notes.md',
@@ -132,10 +147,12 @@ export function NotesHubView() {
                                 'text/markdown;charset=utf-8',
                             )
                         }
+                        aria-label={t('notes.exportMd')}
                         data-testid="notes-export-md"
                     >
                         <IconDownload size={14} />
-                        {t('notes.exportMd')}
+                        <span className="sm:hidden">Markdown</span>
+                        <span className="hidden sm:inline">{t('notes.exportMd')}</span>
                     </Button>
                     <Button
                         variant="secondary"
@@ -148,10 +165,12 @@ export function NotesHubView() {
                                 'application/json;charset=utf-8',
                             )
                         }
+                        aria-label={t('notes.exportJson')}
                         data-testid="notes-export-json"
                     >
                         <IconDownload size={14} />
-                        {t('notes.exportJson')}
+                        <span className="sm:hidden">JSON</span>
+                        <span className="hidden sm:inline">{t('notes.exportJson')}</span>
                     </Button>
                 </div>
             </div>
@@ -398,6 +417,34 @@ export function NotesHubView() {
                     })}
                 </div>
             )}
+
+            <Modal
+                open={preview !== null}
+                onClose={() => setPreview(null)}
+                title={t('notes.previewMd')}
+                maxWidthClass="max-w-3xl"
+                testId="notes-preview-dialog"
+            >
+                {preview !== null && (
+                    <>
+                        <div className="flex justify-end mb-3">
+                            <Button
+                                size="sm"
+                                data-testid="notes-preview-export"
+                                onClick={() => void handleExportNotes(
+                                    'omnireader-notes.md', preview, 'text/markdown;charset=utf-8',
+                                )}
+                            >
+                                <IconDownload size={14} />
+                                {t('notes.exportMd')}
+                            </Button>
+                        </div>
+                        <Suspense fallback={<p role="status">{t('common.loading')}</p>}>
+                            <NotesPreview text={preview} />
+                        </Suspense>
+                    </>
+                )}
+            </Modal>
 
             <ConfirmDialog
                 open={Boolean(deleteTarget)}

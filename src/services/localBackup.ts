@@ -1,3 +1,4 @@
+import { bookStateForWire, bookStateTime, type StoredBookState } from '../storage/bookState.ts';
 import { reqToPromise, runTx, STORES } from '../storage/db.ts';
 import { mergeReaderPreferences } from '../storage/repositories.ts';
 import type {
@@ -69,21 +70,21 @@ export async function exportLocalBackupSnapshot(): Promise<LocalBackupSnapshot> 
             )) as KvEntry<Partial<ReaderPreferences>> | undefined;
             const syncedStatesRow = (await reqToPromise(
                 s[STORES.KV_SETTINGS].get(SYNCED_BOOK_STATES_KV),
-            )) as KvEntry<Record<BookId, WireBookState>> | undefined;
+            )) as KvEntry<Record<BookId, StoredBookState>> | undefined;
 
             const stateMap = new Map<BookId, WireBookState>();
             for (const [bookKey, st] of Object.entries(syncedStatesRow?.value ?? {})) {
-                stateMap.set(bookKey, st);
+                stateMap.set(bookKey, {
+                    book_key: bookKey,
+                    reading_status: st.reading_status,
+                    collection_ids: st.collection_ids,
+                    updated_at: st.updated_at,
+                });
             }
             for (const meta of metas) {
                 const existing = stateMap.get(meta.id);
-                if (!existing || meta.updatedAt >= existing.updated_at) {
-                    stateMap.set(meta.id, {
-                        book_key: meta.id,
-                        reading_status: meta.readingStatus,
-                        collection_ids: meta.collectionIds,
-                        updated_at: meta.updatedAt,
-                    });
+                if (!existing || bookStateTime(meta) >= existing.updated_at) {
+                    stateMap.set(meta.id, bookStateForWire(meta));
                 }
             }
 
@@ -209,8 +210,8 @@ export async function importLocalBackupSnapshot(raw: unknown): Promise<LocalBack
             if (bookStates.length > 0) {
                 const syncedRow = (await reqToPromise(
                     s[STORES.KV_SETTINGS].get(SYNCED_BOOK_STATES_KV),
-                )) as KvEntry<Record<BookId, WireBookState>> | undefined;
-                const syncedMap: Record<BookId, WireBookState> = { ...(syncedRow?.value ?? {}) };
+                )) as KvEntry<Record<BookId, StoredBookState>> | undefined;
+                const syncedMap: Record<BookId, StoredBookState> = { ...(syncedRow?.value ?? {}) };
 
                 for (const item of bookStates) {
                     if (
@@ -230,26 +231,27 @@ export async function importLocalBackupSnapshot(raw: unknown): Promise<LocalBack
                             : 'unread';
 
                     const prevSynced = syncedMap[item.book_key];
-                    if (!prevSynced || updatedAt > prevSynced.updated_at) {
-                        syncedMap[item.book_key] = {
-                            book_key: item.book_key,
-                            reading_status: validStatus,
-                            collection_ids: collectionIds,
-                            updated_at: updatedAt,
-                        };
-                        stats.bookStatesMerged++;
-                    }
-
                     const meta = (await reqToPromise(
                         s[STORES.BOOK_META].get(item.book_key),
                     )) as BookMeta | undefined;
-                    if (meta && updatedAt > meta.updatedAt) {
+                    if (prevSynced && updatedAt <= prevSynced.updated_at) continue;
+                    if (meta && updatedAt <= bookStateTime(meta)) continue;
+                    syncedMap[item.book_key] = {
+                        book_key: item.book_key,
+                        reading_status: validStatus,
+                        collection_ids: collectionIds,
+                        updated_at: updatedAt,
+                        ...(!meta ? { pendingRestore: true } : {}),
+                    };
+                    stats.bookStatesMerged++;
+                    if (meta) {
                         await reqToPromise(
                             s[STORES.BOOK_META].put({
                                 ...meta,
                                 readingStatus: validStatus,
                                 collectionIds,
-                                updatedAt,
+                                updatedAt: Math.max(meta.updatedAt, updatedAt),
+                                stateUpdatedAt: updatedAt,
                                 stateDirty: true,
                             }),
                         );

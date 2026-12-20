@@ -1,5 +1,5 @@
 import { Button as IconButton, Form, Input } from '@crackrammer/prism-design-react';
-import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useI18n } from '../../i18n/index.ts';
 import { useChineseScriptConverter } from '../../services/chineseScript.ts';
 import { useStore } from '../../stores/createStore.ts';
@@ -264,6 +264,11 @@ export function ReaderDrawer({
     } | null>(null);
     const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const prevTabRef = useRef<ReaderDrawerTab>(null);
+    const searchRef = useRef<HTMLInputElement>(null);
+
+    useLayoutEffect(() => {
+        if (activeDrawerTab === 'search') searchRef.current?.focus({ preventScroll: true });
+    }, [activeDrawerTab]);
 
     useEffect(() => {
         setLocalQuery(searchQuery);
@@ -527,7 +532,7 @@ export function ReaderDrawer({
                         onChange={e => handleSearchInput(e.target.value)}
                         placeholder={t('reader.searchPlaceholder')}
                         data-testid="reader-search-input"
-                        autoFocus
+                        ref={searchRef}
                         className="flex-1 min-w-0 h-9 px-3 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-sm text-[var(--text-primary)] focus:outline-none focus:border-[var(--accent)]"
                     />
                 </Form>

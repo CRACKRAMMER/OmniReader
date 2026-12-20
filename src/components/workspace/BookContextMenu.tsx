@@ -14,6 +14,7 @@ import {
 import { pushToast } from '../../stores/toastStore.ts';
 import type { ReadingStatus, UnifiedBookItem } from '../../types/index.ts';
 import { BookCover } from '../ui/BookCover.tsx';
+import { useDialogLayer } from '../ui/useDialogLayer.ts';
 import { ConfirmDialog } from '../ui/ConfirmDialog.tsx';
 import {
     IconBookOpen,
@@ -53,7 +54,7 @@ export function BookContextMenu({
     onEnterSelectMode?: (bookId: string) => void;
 }) {
     const { t } = useI18n();
-    const menuRef = useRef<HTMLDivElement | null>(null);
+    const menuRef = useDialogLayer(Boolean(target), onClose, target?.trigger);
     const [pendingDelete, setPendingDelete] = useState<{
         book: UnifiedBookItem;
         mode: DeleteMode;
@@ -71,7 +72,7 @@ export function BookContextMenu({
         const maxTop = Math.max(margin, window.innerHeight - height - margin);
         el.style.left = `${Math.min(Math.max(margin, target.x), maxLeft)}px`;
         el.style.top = `${Math.min(Math.max(margin, target.y), maxTop)}px`;
-    }, [target]);
+    }, [target, menuRef]);
 
     const onCloseRef = useRef(onClose);
     const openedAtRef = useRef(0);
@@ -83,15 +84,7 @@ export function BookContextMenu({
         if (!target) return;
         openedAtRef.current = Date.now();
         const el = menuRef.current;
-        const focusFirst = requestAnimationFrame(() => {
-            el?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus();
-        });
         const onKeyDown = (e: KeyboardEvent) => {
-            if (e.key === 'Escape') {
-                e.preventDefault();
-                onCloseRef.current();
-                return;
-            }
             if (!el) return;
             const items = Array.from(
                 el.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'),
@@ -117,22 +110,15 @@ export function BookContextMenu({
                 onCloseRef.current();
             }
         };
-        const onNativeBack = (e: Event) => {
-            e.preventDefault();
-            onCloseRef.current();
-        };
         window.addEventListener('keydown', onKeyDown);
         if (target.mode === 'cursor') {
             window.addEventListener('resize', onResize);
         }
-        window.addEventListener('omnireader-back', onNativeBack);
         return () => {
-            cancelAnimationFrame(focusFirst);
             window.removeEventListener('keydown', onKeyDown);
             window.removeEventListener('resize', onResize);
-            window.removeEventListener('omnireader-back', onNativeBack);
         };
-    }, [target]);
+    }, [target, menuRef]);
 
     const handleDeleteConfirm = async () => {
         if (!pendingDelete) return;
@@ -326,7 +312,7 @@ export function BookContextMenu({
                                   left: `${Math.max(12, target.x)}px`,
                                   top: `${Math.max(12, target.y)}px`,
                               }}
-                              className="fixed w-56 rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] shadow-[var(--shadow-float)] py-1.5 text-sm text-[var(--text-primary)] overflow-hidden"
+                              className="fixed w-56 max-w-[calc(100vw-24px)] max-h-[calc(100dvh-24px)] rounded-xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] shadow-[var(--shadow-float)] py-1.5 text-sm text-[var(--text-primary)] overflow-y-auto"
                           >
                               <div className="px-3 py-1.5 border-b border-[var(--border-subtle)] mb-1">
                                   <div className="text-xs font-semibold text-[var(--text-primary)] truncate">

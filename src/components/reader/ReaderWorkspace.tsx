@@ -1,4 +1,4 @@
-import { Button as IconButton, Checkbox, Slider } from '@crackrammer/prism-design-react';
+import { Button as IconButton, Checkbox, handleBack, Slider } from '@crackrammer/prism-design-react';
 import {
     lazy,
     Suspense,
@@ -130,8 +130,6 @@ export function ReaderWorkspace() {
     const [pageMetrics, setPageMetrics] = useState<ReaderPageMetrics | null>(null);
     const [chromeVisible, setChromeVisible] = useState(true);
     const [ttsOpen, setTtsOpen] = useState(false);
-    const [ttsPlaying, setTtsPlaying] = useState(false);
-    const [ttsAutoPlayNext, setTtsAutoPlayNext] = useState(false);
     const [brightnessOpen, setBrightnessOpen] = useState(false);
     const [shortcutsOpen, setShortcutsOpen] = useState(false);
     const [lightboxImage, setLightboxImage] = useState<LightboxImage | null>(null);
@@ -156,8 +154,6 @@ export function ReaderWorkspace() {
             setPageMetrics(null);
             setChromeVisible(true);
             setTtsOpen(false);
-            setTtsPlaying(false);
-            setTtsAutoPlayNext(false);
             setBrightnessOpen(false);
             setShortcutsOpen(false);
             setLightboxImage(null);
@@ -179,10 +175,13 @@ export function ReaderWorkspace() {
         };
     }, [activeBookId]);
 
+    const volumePaging = preferences.volumeKeyPaging && !ttsOpen && !activeDrawerTab &&
+        !typographyOpen && !brightnessOpen && !shortcutsOpen && !lightboxImage &&
+        !pendingSelection && !annotationDialog && !loadingBook && !loadError;
     useEffect(() => {
         if (!activeBookId) return;
-        setNativeVolumeKeyPaging(preferences.volumeKeyPaging && !ttsPlaying);
-    }, [activeBookId, preferences.volumeKeyPaging, ttsPlaying]);
+        setNativeVolumeKeyPaging(volumePaging);
+    }, [activeBookId, volumePaging]);
 
     useEffect(() => {
         if (!activeBookId) return;
@@ -200,7 +199,7 @@ export function ReaderWorkspace() {
     useEffect(() => {
         if (!activeBookId) return;
         const onVolumeKey = (e: Event) => {
-            if (!preferences.volumeKeyPaging || ttsPlaying) return;
+            if (!volumePaging) return;
             const detail = (e as CustomEvent<'up' | 'down'>).detail;
             if (detail === 'up') {
                 rendererRef.current?.prev();
@@ -210,7 +209,7 @@ export function ReaderWorkspace() {
         };
         window.addEventListener('omnireader-volume-key', onVolumeKey);
         return () => window.removeEventListener('omnireader-volume-key', onVolumeKey);
-    }, [activeBookId, preferences.volumeKeyPaging, ttsPlaying]);
+    }, [activeBookId, volumePaging]);
 
     const effectiveChromeVisible =
         chromeVisible ||
@@ -286,7 +285,7 @@ export function ReaderWorkspace() {
                 return;
             }
             if (annotationDialog) {
-                setAnnotationDialog(null);
+                if (!handleBack()) setAnnotationDialog(null);
                 e.preventDefault();
                 return;
             }
@@ -381,6 +380,9 @@ export function ReaderWorkspace() {
                 return;
             }
             if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+            // Space activates the focused button, including when its icon is the event target.
+            if (e.key === ' ' && target?.closest?.('button, [role="button"]')) return;
 
             if (e.key === 'ArrowLeft') {
                 e.preventDefault();
@@ -493,9 +495,11 @@ export function ReaderWorkspace() {
         void updateReaderPreferences({ paginationMode: next });
     };
 
-    const handleScrub = (fraction: number) => {
+    const pdfPageCount = payload?.format === 'pdf' ? pdfNumPages || pdfPageTexts.length : 0;
+    const isPdf = payload?.format === 'pdf';
+    const handleScrub = (value: number) => {
         if (!payload) return;
-        const clamped = Math.min(1, Math.max(0, fraction));
+        const clamped = Math.min(1, Math.max(0, value / 1000));
         let locator: ReadingLocator;
         if (payload.format === 'txt') {
             const total = Math.max(1, payload.txtChapters.length);
@@ -524,14 +528,14 @@ export function ReaderWorkspace() {
                 chapterTitle: payload.epubChapters[chIdx]?.title,
             };
         } else if (payload.format === 'pdf') {
-            const total = Math.max(1, pdfNumPages || pdfPageTexts.length || 1);
-            const pageIdx = Math.min(total - 1, Math.max(0, Math.round(clamped * (total - 1))));
+            if (!pdfPageCount) return;
+            const pageIdx = Math.min(pdfPageCount - 1, Math.max(0, value - 1));
             locator = {
                 chapterIndex: pageIdx,
                 blockIndex: 0,
                 charOffset: 0,
                 blockProgress: 0,
-                percentage: (pageIdx + 1) / total,
+                percentage: (pageIdx + 1) / pdfPageCount,
                 chapterTitle: `Page ${pageIdx + 1}`,
             };
         } else {
@@ -563,7 +567,6 @@ export function ReaderWorkspace() {
         if (payload.format === 'txt' && curCh < payload.txtChapters.length - 1) {
             const nextIdx = curCh + 1;
             const total = Math.max(1, payload.txtChapters.length);
-            setTtsAutoPlayNext(true);
             navigateReaderTo(
                 {
                     chapterIndex: nextIdx,
@@ -580,7 +583,6 @@ export function ReaderWorkspace() {
         if (payload.format === 'epub' && curCh < payload.epubChapters.length - 1) {
             const nextIdx = curCh + 1;
             const total = Math.max(1, payload.epubChapters.length);
-            setTtsAutoPlayNext(true);
             navigateReaderTo(
                 {
                     chapterIndex: nextIdx,
@@ -594,7 +596,6 @@ export function ReaderWorkspace() {
             );
             return true;
         }
-        setTtsAutoPlayNext(false);
         return false;
     }, [payload, currentLocator?.chapterIndex]);
 
@@ -1091,14 +1092,8 @@ export function ReaderWorkspace() {
                             chapterIndex={currentLocator?.chapterIndex ?? 0}
                             textScript={textScript}
                             convertScript={convertScript}
-                            autoPlay={ttsAutoPlayNext}
                             onChapterFinished={handleTtsChapterFinished}
-                            onPlayingChange={setTtsPlaying}
-                            onClose={() => {
-                                setTtsAutoPlayNext(false);
-                                setTtsPlaying(false);
-                                setTtsOpen(false);
-                            }}
+                            onClose={() => setTtsOpen(false)}
                         />
                     </div>
                 ) : null}
@@ -1136,13 +1131,17 @@ export function ReaderWorkspace() {
 
                                 <Slider
                                     nativeAppearance
-                                    min={0}
-                                    max={1000}
+                                    min={isPdf ? 1 : 0}
+                                    max={isPdf ? Math.max(1, pdfPageCount) : 1000}
                                     step={1}
                                     aria-label="Reading progress"
                                     data-testid="reader-progress-scrubber"
-                                    value={Math.round((currentLocator?.percentage ?? 0) * 1000)}
-                                    onChange={e => handleScrub(Number(e.target.value) / 1000)}
+                                    value={
+                                        isPdf
+                                            ? (currentLocator?.chapterIndex ?? 0) + 1
+                                            : Math.round((currentLocator?.percentage ?? 0) * 1000)
+                                    }
+                                    onChange={e => handleScrub(Number(e.target.value))}
                                     className="flex-1 min-w-0 accent-[var(--accent)] cursor-pointer"
                                 />
 
@@ -1250,7 +1249,12 @@ export function ReaderWorkspace() {
                 }}
             />
 
-            {/* Annotation Create/Edit Modal */}
+            {/* Right Navigation / Search / Annotations Drawer */}
+            <ReaderDrawer
+                onEditAnnotation={ann => setAnnotationDialog({ mode: 'edit', annotation: ann })}
+            />
+
+            {/* Keep the editor above the drawer that opened it, including its backdrop. */}
             <AnnotationModal
                 open={annotationDialog !== null}
                 quote={
@@ -1299,11 +1303,6 @@ export function ReaderWorkspace() {
                 open={shortcutsOpen}
                 writingDirection={writingDirection}
                 onClose={() => setShortcutsOpen(false)}
-            />
-
-            {/* Right Navigation / Search / Annotations Drawer */}
-            <ReaderDrawer
-                onEditAnnotation={ann => setAnnotationDialog({ mode: 'edit', annotation: ann })}
             />
 
             {/* Full-Screen Zoomable Image Lightbox (EPUB & Markdown) */}

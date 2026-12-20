@@ -1,18 +1,15 @@
-import { sha256 } from '@noble/hashes/sha2.js';
 import {
     exportLocalBackupSnapshot,
     importLocalBackupSnapshot,
     type LocalBackupSnapshot,
 } from '../../services/localBackup.ts';
-import { importBytesAsBook } from '../../services/bookImporter.ts';
-import { getOriginalBookBytes, listBookMetas } from '../../storage/repositories.ts';
+import { syncCloudBookFiles } from './cloudBookFiles.ts';
 import { assertHttpUrl } from '../../utils/urlSafety.ts';
 import type {
-    CloudBookIndexFile,
     CloudSyncResult,
     WebDavSyncConfig,
 } from './cloudSyncTypes.ts';
-import { bytesToBase64, cloudHttpRequest, utf8ToBytes } from './nativeHttp.ts';
+import { bytesToBase64, cloudHttpRequest, snapshotWriteHeaders, utf8ToBytes, verifyCloudSnapshot } from './nativeHttp.ts';
 
 export interface WebDavEntry {
     href: string;
@@ -25,38 +22,7 @@ export function buildBasicAuthHeader(username: string, password: string): string
     return `Basic ${bytesToBase64(utf8ToBytes(`${username}:${password}`))}`;
 }
 
-const SAFE_REMOTE_BOOK_RE = /^[a-z0-9._-]+\.(?:txt|md|markdown|epub|pdf)$/i;
-
-export function sha256Hex(bytes: Uint8Array): string {
-    const digest = sha256(bytes);
-    let hex = '';
-    for (let i = 0; i < digest.length; i++) {
-        hex += digest[i].toString(16).padStart(2, '0');
-    }
-    return hex;
-}
-
-export function isSafeRemoteBookName(name: unknown): name is string {
-    if (typeof name !== 'string') return false;
-    const trimmed = name.trim();
-    if (!trimmed || trimmed.length > 180) return false;
-    if (trimmed.includes('..') || trimmed.includes('/') || trimmed.includes('\\')) return false;
-    return SAFE_REMOTE_BOOK_RE.test(trimmed);
-}
-
-export function sanitizeCloudBookFilename(raw: unknown, fallbackFormat: string): string {
-    const ext = ['txt', 'md', 'markdown', 'epub', 'pdf'].includes(fallbackFormat)
-        ? fallbackFormat
-        : 'txt';
-    if (typeof raw !== 'string') return `book.${ext}`;
-    const base = raw
-        .replace(/[/\\]+/g, '_')
-        .replace(/\.\.+/g, '.')
-        .replace(/\p{Cc}/gu, '')
-        .trim();
-    if (!base) return `book.${ext}`;
-    return /\.(?:txt|md|markdown|epub|pdf)$/i.test(base) ? base : `${base}.${ext}`;
-}
+export { isSafeRemoteBookName, sanitizeCloudBookFilename, sha256Hex } from './cloudBookFiles.ts';
 
 export function normalizeWebDavFolderUrl(rawUrl: string): string {
     const safe = assertHttpUrl(rawUrl, 'WebDAV URL');
@@ -223,14 +189,12 @@ export async function syncWithWebDav(params: {
     let sessionsMerged = 0;
 
     const stateUrl = `${baseUrl}sync-state-v1.json`;
-    const getStateRes = await cloudHttpRequest(
-        {
-            url: stateUrl,
-            method: 'GET',
-            headers: { Authorization: authHeader, Accept: 'application/json' },
-        },
-        params.fetchImpl,
-    );
+    const readJson = (url: string) => cloudHttpRequest({
+        url,
+        method: 'GET',
+        headers: { Authorization: authHeader, Accept: 'application/json' },
+    }, params.fetchImpl);
+    const getStateRes = await readJson(stateUrl);
 
     if (getStateRes.ok && getStateRes.bytes.byteLength > 0) {
         try {
@@ -249,22 +213,23 @@ export async function syncWithWebDav(params: {
         throw new Error(`WebDAV read failed (HTTP ${getStateRes.status})`);
     }
 
-    const mergedSnapshot = sanitizeSnapshotForCloud(await exportSnap());
-    const putStateRes = await cloudHttpRequest(
-        {
-            url: stateUrl,
+    const writeJson = async (url: string, original: typeof getStateRes, text: string) => {
+        const reload = () => readJson(url);
+        const result = await cloudHttpRequest({
+            url,
             method: 'PUT',
             headers: {
                 Authorization: authHeader,
+                ...await snapshotWriteHeaders(original, reload),
                 'Content-Type': 'application/json; charset=utf-8',
             },
-            body: JSON.stringify(mergedSnapshot, null, 2),
-        },
-        params.fetchImpl,
-    );
-    if (!putStateRes.ok && putStateRes.status !== 201 && putStateRes.status !== 204) {
-        throw new Error(`WebDAV write failed (HTTP ${putStateRes.status})`);
-    }
+            body: text,
+        }, params.fetchImpl);
+        if (!result.ok) throw new Error(`WebDAV write failed (HTTP ${result.status})`);
+        await verifyCloudSnapshot(text, reload);
+    };
+    const mergedSnapshot = sanitizeSnapshotForCloud(await exportSnap());
+    await writeJson(stateUrl, getStateRes, JSON.stringify(mergedSnapshot, null, 2));
 
     let uploadedBooks = 0;
     let downloadedBooks = 0;
@@ -274,122 +239,37 @@ export async function syncWithWebDav(params: {
         await ensureWebDavCollection(booksDirUrl, authHeader, params.fetchImpl);
 
         const indexUrl = `${booksDirUrl}index.json`;
-        let remoteIndex: CloudBookIndexFile = {
-            schema_version: 1,
-            updated_at: Date.now(),
-            books: {},
-        };
-
-        const idxRes = await cloudHttpRequest(
-            {
-                url: indexUrl,
-                method: 'GET',
-                headers: { Authorization: authHeader, Accept: 'application/json' },
-            },
-            params.fetchImpl,
-        );
+        const idxRes = await readJson(indexUrl);
         if (!idxRes.ok && idxRes.status !== 404) {
             throw new Error(`WebDAV book index fetch failed (HTTP ${idxRes.status})`);
         }
-        if (idxRes.ok && idxRes.bytes.byteLength > 0) {
-            try {
-                const parsed = JSON.parse(idxRes.text()) as CloudBookIndexFile;
-                if (parsed?.books && typeof parsed.books === 'object') {
-                    remoteIndex = parsed;
-                }
-            } catch {
-                // Start with empty index if corrupt
-            }
-        }
-
-        const localMetas = await listBookMetas();
-        const localByHash = new Map(
-            localMetas.filter(m => m.hasLocalPayload && m.contentHash).map(m => [m.contentHash, m]),
-        );
-
-        let indexChanged = false;
-
-        // Upload local books missing on WebDAV
-        for (const [hash, meta] of localByHash.entries()) {
-            if (remoteIndex.books[hash]) continue;
-            const orig = await getOriginalBookBytes(meta.id);
-            if (!orig) continue;
-            const remoteName = `${hash}.${meta.format}`;
-            const putBookRes = await cloudHttpRequest(
-                {
-                    url: `${booksDirUrl}${encodeURIComponent(remoteName)}`,
+        ({ uploadedBooks, downloadedBooks } = await syncCloudBookFiles({
+            indexText: idxRes.ok ? idxRes.text() : null,
+            async upload(remoteName, original) {
+                const result = await cloudHttpRequest({
+                    url: booksDirUrl + encodeURIComponent(remoteName),
                     method: 'PUT',
                     headers: {
                         Authorization: authHeader,
-                        'Content-Type': orig.mime || 'application/octet-stream',
+                        'Content-Type': original.mime || 'application/octet-stream',
                     },
-                    body: orig.bytes,
+                    body: original.bytes,
                     timeoutMs: 120_000,
-                },
-                params.fetchImpl,
-            );
-            if (putBookRes.ok || putBookRes.status === 201 || putBookRes.status === 204) {
-                remoteIndex.books[hash] = {
-                    bookId: meta.id,
-                    contentHash: hash,
-                    format: meta.format,
-                    filename: meta.filename,
-                    title: meta.title,
-                    size: orig.bytes.byteLength,
-                    updatedAt: meta.updatedAt,
-                    remoteName,
-                };
-                uploadedBooks++;
-                indexChanged = true;
-            }
-        }
-
-        // Download remote books missing locally
-        for (const [hash, entry] of Object.entries(remoteIndex.books)) {
-            if (localByHash.has(hash)) continue;
-            if (!isSafeRemoteBookName(entry?.remoteName)) continue;
-            const dlRes = await cloudHttpRequest(
-                {
-                    url: `${booksDirUrl}${encodeURIComponent(entry.remoteName)}`,
+                }, params.fetchImpl);
+                if (!result.ok) throw new Error(`WebDAV book upload failed (HTTP ${result.status})`);
+            },
+            async download(entry) {
+                const result = await cloudHttpRequest({
+                    url: booksDirUrl + encodeURIComponent(entry.remoteName),
                     method: 'GET',
                     headers: { Authorization: authHeader },
                     timeoutMs: 120_000,
-                },
-                params.fetchImpl,
-            );
-            if (dlRes.ok && dlRes.bytes.byteLength > 0) {
-                const expectedHash = (entry.contentHash || hash || '').trim().toLowerCase();
-                if (!/^[a-f0-9]{64}$/.test(expectedHash) || sha256Hex(dlRes.bytes) !== expectedHash) {
-                    continue;
-                }
-                const safeFilename = sanitizeCloudBookFilename(entry.filename, entry.format);
-                try {
-                    await importBytesAsBook(dlRes.bytes, safeFilename);
-                    downloadedBooks++;
-                } catch {
-                    // Skip corrupted/unparseable book without miscounting download
-                }
-            }
-        }
-
-        if (indexChanged) {
-            remoteIndex.updated_at = Date.now();
-            const putIdxRes = await cloudHttpRequest(
-                {
-                    url: indexUrl,
-                    method: 'PUT',
-                    headers: {
-                        Authorization: authHeader,
-                        'Content-Type': 'application/json; charset=utf-8',
-                    },
-                    body: JSON.stringify(remoteIndex, null, 2),
-                },
-                params.fetchImpl,
-            );
-            if (!putIdxRes.ok && putIdxRes.status !== 201 && putIdxRes.status !== 204) {
-                throw new Error(`WebDAV book index upload failed (HTTP ${putIdxRes.status})`);
-            }
-        }
+                }, params.fetchImpl);
+                if (!result.ok) throw new Error(`WebDAV book download failed (HTTP ${result.status})`);
+                return result.bytes;
+            },
+            writeIndex: text => writeJson(indexUrl, idxRes, text),
+        }));
     }
 
     return {

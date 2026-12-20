@@ -13,7 +13,7 @@
   </p>
 </div>
 
-**OmniReader** 是基于 **React**、**TypeScript** 与 **Tauri 2** 构建的跨平台本地优先电子书阅读器，覆盖 **Web PWA**、**macOS**、**Windows**、**Linux** 与 **Android**。开箱即支持 100% 离线阅读，亦可按需接入任意实现 **OBLP v1（开放书库协议）** 的自托管书库（例如 [OmniVault](https://github.com/CRACKRAMMER/OmniVault)）进行多端藏书浏览与进度同步。
+**OmniReader** 是基于 **React**、**TypeScript** 与 **Tauri 2** 构建的跨平台本地优先电子书阅读器，覆盖 **Web PWA**、**macOS**、**Windows**、**Linux** 与 **Android**。书籍保存在本地，支持离线阅读，亦可按需接入任意实现 **OBLP v1（开放书库协议）** 的自托管书库（例如 [OmniVault](https://github.com/CRACKRAMMER/OmniVault)）进行多端藏书浏览与进度同步。
 
 ## 界面预览
 
@@ -92,7 +92,7 @@ sudo pacman -Sy omnireader
 | **EPUB** | 沙箱 `<iframe sandbox="allow-same-origin">` + 严格 CSP + DOMPurify 净化，原生 `Blob` 资源与浅色/羊皮纸/深墨主题无缝同步 |
 | **PDF** | 完全离线打包 PDF.js v6（内置 cMaps、标准字体与 WASM）、虚拟滚动与双页展阅、护眼主题适配与归一化批注框 |
 
-- **100% 离线本地优先**：本地极速秒开与内存预算受控缓存、四色荧光划线、笔记中心、书单集合、阅读统计、自定义字体与 CSS、桌面端右键菜单 / 移动端长按菜单，以及上下滚动 / 单页 / 宽屏双栏多种排版模式。
+- **100% 离线本地优先**：本地极速秒开与内存预算受控缓存、四色荧光划线、笔记中心（按筛选结果预览和导出 Markdown）、书单集合、阅读统计、自定义字体与 CSS、桌面端右键菜单 / 移动端长按菜单，以及上下滚动 / 单页 / 宽屏双栏多种排版模式。
 - **开放书库协议（OBLP v1）**：按需挂载多个自托管书源（如 [OmniVault](https://github.com/CRACKRAMMER/OmniVault)），下载强制 SHA-256 完整性校验，支持按书库授权上传与跨设备进度/划线同步。默认发行版**不硬编码任何远程书库地址**。
 - **可插拔认证与云备份**：原生支持 `oauth2_pkce`（Web `/auth/callback`、桌面端 `127.0.0.1:14290` 本地回环、Android `omnireader://auth/callback`）、`pairing_token`、`bearer_token`，并内置 WebDAV 与 Google Drive 同步。
 
@@ -129,6 +129,10 @@ npm run android:build
 ```
 
 部署 Web PWA 至 Cloudflare Workers Static Assets、Nginx 或 Caddy 时，请开启 SPA 回退至 `/index.html`（用于承接 `/auth/callback` OAuth2 PKCE 回调）；如需在“添加书源”向导中预填默认提示地址，可在构建时指定 `VITE_DEFAULT_SOURCE_URL=https://library.example.com npm run build`。
+
+请用 HTTPS 从站点根目录提供原始构建文件。首次使用 PWA 时须保持联网，等待服务工作线程缓存应用、四种阅读器及 PDF 字体。下载更新后，关闭旧版的全部标签页即可启用新版。清除站点数据会同时清除离线缓存和本地书籍。
+
+Linux 下运行 `npm run package:local` 会把校验通过的包和清单写入 `releases/`。单独打包时，例如执行 `SKIP_WEB=1 SKIP_DESKTOP=1 npm run package:local`，产物写至 `releases/vX.Y.Z/`，上一次完整发行包会保留。脚本依赖 util-linux 的 `flock`。
 
 ## 相关文档
 

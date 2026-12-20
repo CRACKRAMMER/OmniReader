@@ -1,6 +1,8 @@
+import { bookStateTime } from '../storage/bookState.ts';
 import type {
     AnnotationRecord,
     BookId,
+    BookMeta,
     BookPayload,
     HighlightColor,
     ImportedFont,
@@ -13,7 +15,7 @@ import type {
     UnifiedBookItem,
 } from '../types/index.ts';
 import {
-    addReadingSession,
+    addReadingSessions,
     DEFAULT_READER_PREFERENCES,
     getBookMeta,
     getBookPayload,
@@ -25,7 +27,7 @@ import {
     listBookAnnotations,
     listImportedFonts,
     putAnnotation,
-    putBookMeta,
+    patchExistingBook,
     putReadingProgress,
     saveImportedFonts,
     savePreferences,
@@ -179,7 +181,8 @@ export function markReadingActivity(nowMs = Date.now()): void {
     if (trackerPaused || !readerStore.getState().activeBookId) return;
     const prevAnchor = trackerLastActivityMs || trackerSliceStartMs;
     if (trackerSliceStartMs && prevAnchor && nowMs > prevAnchor + IDLE_READING_CAP_MS) {
-        // Resuming after an idle period: start a fresh active slice so the idle gap is never counted
+        // Settle the capped slice before replacing its start on delayed wake-up.
+        void flushReadingSession(nowMs, 1).catch(() => {});
         trackerSliceStartMs = nowMs;
     } else if (!trackerSliceStartMs) {
         trackerSliceStartMs = nowMs;
@@ -207,17 +210,29 @@ export async function flushReadingSession(nowMs = Date.now(), minSeconds = 5): P
     trackerSliceStartMs = endSlice ? 0 : nowMs;
     const { deviceId } = await ensureIdentity();
     const startedAt = Math.max(0, endedAt - durationSec * 1000);
-    const session: ReadingSessionRecord = {
-        id: `rs_${endedAt}_${Math.random().toString(36).slice(2, 8)}`,
-        bookId,
-        dateKey: toLocalDateKey(endedAt),
-        durationSec,
-        startedAt,
-        endedAt,
-        deviceId,
-        synced: false,
-    };
-    await addReadingSession(session);
+    const sessions: ReadingSessionRecord[] = [];
+    let start = startedAt;
+    while (start < endedAt) {
+        const midnight = new Date(start);
+        midnight.setHours(24, 0, 0, 0);
+        const end = Math.min(endedAt, midnight.getTime());
+        // Round only at day boundaries, keeping the total number of whole seconds.
+        const seconds = Math.round((end - startedAt) / 1000) - Math.round((start - startedAt) / 1000);
+        if (seconds > 0) {
+            sessions.push({
+                id: `rs_${end}_${Math.random().toString(36).slice(2, 8)}`,
+                bookId,
+                dateKey: toLocalDateKey(start),
+                durationSec: seconds,
+                startedAt: start,
+                endedAt: end,
+                deviceId,
+                synced: false,
+            });
+        }
+        start = end;
+    }
+    await addReadingSessions(sessions);
     await hydrateReadingStats();
     notifyPendingChanged();
 }
@@ -452,14 +467,18 @@ export async function openBookInReader(bookId: BookId): Promise<boolean> {
         // then persist to IndexedDB in the background without blocking reader render!
         if (meta) {
             const now = Date.now();
-            const shouldPromoteStatus = meta.readingStatus === 'unread';
-            const nextMeta = {
-                ...meta,
-                lastOpenedAt: now,
-                readingStatus: shouldPromoteStatus ? ('reading' as const) : meta.readingStatus,
-                updatedAt: shouldPromoteStatus ? now : meta.updatedAt,
-                stateDirty: meta.stateDirty || shouldPromoteStatus,
+            const markOpened = (current: BookMeta): BookMeta => {
+                const promote = current.readingStatus === 'unread';
+                return {
+                    ...current,
+                    lastOpenedAt: now,
+                    readingStatus: promote ? 'reading' : current.readingStatus,
+                    updatedAt: promote ? now : current.updatedAt,
+                    stateUpdatedAt: promote ? Math.max(now, bookStateTime(current) + 1) : bookStateTime(current),
+                    stateDirty: current.stateDirty || promote,
+                };
             };
+            const nextMeta = markOpened(meta);
             libraryStore.setState(prev => {
                 const exists = prev.localMetas.some(m => m.id === nextMeta.id);
                 const updatedMetas = exists
@@ -470,7 +489,7 @@ export async function openBookInReader(bookId: BookId): Promise<boolean> {
                 );
                 return { localMetas: updatedMetas };
             });
-            void putBookMeta(nextMeta).catch(() => {});
+            void patchExistingBook(bookId, markOpened).catch(() => {});
         }
 
         readerStore.setState({

@@ -34,6 +34,7 @@ export function ShortcutsModal({
         const dialog = dialogRef.current;
         if (!dialog) return;
         const onDialogClose = () => {
+            if (dialog.open) return;
             dialog.returnValue = '';
             onClose();
         };
@@ -96,6 +97,7 @@ export function ShortcutsModal({
     return (
         <dialog
             ref={dialogRef}
+            onCancel={onClose}
             aria-labelledby={titleId}
             data-testid="shortcuts-modal"
             {...({ closedby: 'any' } as Record<string, string>)}
@@ -108,7 +110,7 @@ export function ShortcutsModal({
                 <IconButton
                     iconOnly
                     icon={<IconClose size={17} />}
-                    onClick={() => dialogRef.current?.close()}
+                    onClick={onClose}
                     aria-label={t('common.close')}
                     className="p-1.5 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] cursor-pointer"
                 />
