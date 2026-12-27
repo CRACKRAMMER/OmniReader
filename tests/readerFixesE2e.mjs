@@ -7,6 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import JSZip from 'jszip';
 import { chromium } from 'playwright';
+import { holdSourceLock, verifyRemoteStartupRoutes } from './startupRoutes.mjs';
 import { verifyWorkspaceLayers } from './workspaceLayers.mjs';
 
 function resolveChromiumExecutable() {
@@ -701,19 +702,9 @@ async function verifyLocalStartupRoutes(browser, url) {
         const bookUrl = page.url();
 
         // Another tab may still be refreshing sources. Local links must work immediately.
-        const owner = await context.newPage();
-        await owner.route('**/source-lock', route => route.fulfill({ contentType: 'text/html', body: '<title>Lock</title>' }));
-        await owner.goto(url + '/source-lock');
-        await owner.evaluate(() => new Promise((resolve, reject) => {
-            navigator.locks.request('omnireader-book-sources', () => new Promise(release => {
-                window.releaseLock = release;
-                resolve();
-            })).catch(reject);
-        }));
+        const lock = await holdSourceLock(context, url);
         await page.reload();
-        await owner.waitForFunction(async () => (await navigator.locks.query()).pending.some(
-            lock => lock.name === 'omnireader-book-sources',
-        ));
+        await lock.waitForReader();
         await id('md-reader-content').waitFor();
         await id('reader-exit-btn').click();
         await id('nav-tab-shelf').click();
@@ -738,10 +729,7 @@ async function verifyLocalStartupRoutes(browser, url) {
             await page.goForward();
             await page.waitForURL(/#\/notes$/);
         }
-        await owner.evaluate(async () => {
-            window.releaseLock();
-            await navigator.locks.request('omnireader-book-sources', () => {});
-        });
+        await lock.release();
         await id('notes-hub-view').waitFor();
         assert.equal(new URL(page.url()).hash, '#/notes');
         assert.equal(await id('reader-exit-btn').count(), 0);
@@ -823,10 +811,17 @@ async function verifyLibraryStartup(browser, url) {
             assert.ok(await notice.isVisible());
             if (version === 1) {
                 assert.match(await notice.innerText(), /close/i);
+                const waiting = await context.newPage();
+                waiting.on('pageerror', err => errors.push(err.message));
+                await waiting.goto(url + '/#/shelf');
+                await waiting.getByRole('status').first().waitFor();
+                assert.equal(await waiting.getByTestId('open-import-btn').count(), 0);
                 await owner.close();
                 await page.getByTestId('open-import-btn').waitFor();
+                await waiting.getByTestId('shelf-view').waitFor();
                 assert.equal(await notice.count(), 0);
                 assert.deepEqual(await readProbe(page), [2, 'preserved']);
+                assert.deepEqual(await readProbe(waiting), [2, 'preserved']);
             } else {
                 assert.match(await notice.innerText(), /data/i);
                 assert.deepEqual(await readProbe(page), [3, 'preserved']);
@@ -834,6 +829,43 @@ async function verifyLibraryStartup(browser, url) {
         } finally {
             await context.close();
         }
+    }
+
+    // Abort a real upgrade after schema changes have been queued, then use the visible retry.
+    const context = await browser.newContext({ serviceWorkers: 'block', locale: 'en-US' });
+    try {
+        const holder = await blank(context, 1);
+        await holder.close();
+        const retry = await context.newPage();
+        retry.on('pageerror', err => errors.push(err.message));
+        await retry.addInitScript(() => {
+            if (sessionStorage.getItem('aborted')) return;
+            const open = IDBFactory.prototype.open;
+            IDBFactory.prototype.open = function (...args) {
+                const request = open.apply(this, args);
+                if (args[0] === 'omnireader_v2' && args[1] === 2) {
+                    request.addEventListener('upgradeneeded', () => {
+                        const tx = request.transaction;
+                        tx.objectStore('probe').get(1).onsuccess = () => {
+                            sessionStorage.setItem('aborted', 'yes');
+                            tx.abort();
+                        };
+                    });
+                }
+                return request;
+            };
+        });
+        await retry.goto(url + '/#/shelf');
+        const notice = retry.getByTestId('library-open-error');
+        await notice.waitFor();
+        assert.equal(await retry.evaluate(() => sessionStorage.getItem('aborted')), 'yes');
+        assert.equal(await retry.getByTestId('open-import-btn').count(), 0);
+        assert.deepEqual(await readProbe(retry), [1, 'preserved']);
+        await notice.getByRole('button', { name: 'Retry' }).click();
+        await retry.getByTestId('shelf-view').waitFor();
+        assert.deepEqual(await readProbe(retry), [2, 'preserved']);
+    } finally {
+        await context.close();
     }
 
     const page = await browser.newPage({
@@ -875,6 +907,7 @@ async function run() {
     try {
         await verifyLibraryStartup(browser, spa.url);
         await verifyLocalStartupRoutes(browser, spa.url);
+        await verifyRemoteStartupRoutes(browser, spa.url);
         await verifyEpubPreview(browser, spa.url);
         await verifyLongParagraphPosition(browser, spa.url);
         await verifyShelfAndReadingHistory(browser, spa.url);

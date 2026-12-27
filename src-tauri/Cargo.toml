@@ -1,6 +1,6 @@
 [package]
 name = "omnireader"
-version = "2.2.0"
+version = "2.2.1"
 description = "OmniReader cross-platform e-book reader"
 license = "MIT"
 authors = ["OmniReader Contributors"]
