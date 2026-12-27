@@ -313,6 +313,30 @@ test('an old response cannot acknowledge a new connection even when cursors matc
     assert.equal((await loadBookSources())[0].connectionId, 'second');
 });
 
+test('malformed saved sources cannot leak into providers or replace the last usable settings', async () => {
+    const { hydrateSyncStore } = await import('../src/stores/syncStore.ts');
+    const expired = { ...source, id: 'expired', authType: 'pairing_token', sessionExpired: true };
+    for (const bad of [
+        null,
+        { ...expired, grantedCapabilities: undefined },
+        { ...expired, grantedCapabilities: 'catalog.read' },
+        { ...expired, grantedCapabilities: [{}] },
+        { ...expired, capabilities: null },
+        { ...expired, permissions: 'books:read' },
+    ]) {
+        const stored = [{ ...source, id: 'other' }, bad];
+        await setKv('book_sources_v1', stored);
+        await assert.rejects(hydrateSyncStore(), /invalid saved book source/i);
+        assert.deepEqual(providerRegistry.listAll(), []);
+        assert.deepEqual(syncStore.getState().sources, [source]);
+        assert.deepEqual(await loadBookSources(), stored);
+    }
+    await setKv('book_sources_v1', [expired]);
+    await hydrateSyncStore();
+    assert.equal(syncStore.getState().sources[0].sessionExpired, true);
+    assert.equal(providerRegistry.listActive().length, 0);
+});
+
 test('a previous session credential is ignored when the same source ID is reconnected', async t => {
     const { commitSourceChange } = await import('../src/providers/auth/credentialStore.ts');
     const { hydrateSyncStore } = await import('../src/stores/syncStore.ts');

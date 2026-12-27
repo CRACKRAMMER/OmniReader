@@ -235,6 +235,21 @@ export async function hydrateSyncStore(): Promise<void> {
     return withSourceWrite(loadSyncStore, true);
 }
 
+function validateSavedSources(sources: BookSourceConfig[]): void {
+    const strings = (value: unknown) => Array.isArray(value) && value.every(item => typeof item === 'string');
+    for (const source of sources) {
+        if (
+            !source || typeof source.id !== 'string' || !source.id ||
+            typeof source.name !== 'string' || typeof source.baseUrl !== 'string' ||
+            typeof source.apiBaseUrl !== 'string' || typeof source.enabled !== 'boolean' ||
+            !strings(source.capabilities) || !strings(source.grantedCapabilities) ||
+            (source.permissions !== undefined && !strings(source.permissions))
+        ) {
+            throw new Error('Invalid saved book source configuration');
+        }
+    }
+}
+
 async function loadSyncStore(): Promise<void> {
     const revision = await loadSourceRevision();
     const [deviceId, savedDeviceName, savedAutoSync, savedSources, savedActiveSync, credBundle] =
@@ -247,6 +262,9 @@ async function loadSyncStore(): Promise<void> {
             loadAllSourceCredentials(),
         ]);
 
+    // Validate the complete snapshot before replacing any provider or publishing it to the UI.
+    // Missing grants must never be inferred from the server's advertised capabilities.
+    validateSavedSources(savedSources);
     await assertSourceRevision(revision);
     providerRegistry.revision = revision;
     const deviceName = savedDeviceName || defaultDeviceName();

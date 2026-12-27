@@ -685,6 +685,185 @@ async function verifyShelfAndReadingHistory(browser, url) {
     }
 }
 
+async function verifyLocalStartupRoutes(browser, url) {
+    const context = await browser.newContext({ serviceWorkers: 'block', locale: 'en-US' });
+    const page = await context.newPage();
+    const id = name => page.getByTestId(name);
+    const errors = [];
+    page.on('pageerror', error => errors.push(error.message));
+    try {
+        await page.goto(url);
+        await importLocalFile(page, 'offline.md', 'text/markdown', Buffer.from('# Local\n\nRead offline.'));
+        await id('nav-tab-shelf').click();
+        await id('shelf-view').getByText('offline', { exact: true }).first().click();
+        await id('md-reader-content').waitFor();
+        await page.waitForURL(/#\/read\//);
+        const bookUrl = page.url();
+
+        // Another tab may still be refreshing sources. Local links must work immediately.
+        const owner = await context.newPage();
+        await owner.route('**/source-lock', route => route.fulfill({ contentType: 'text/html', body: '<title>Lock</title>' }));
+        await owner.goto(url + '/source-lock');
+        await owner.evaluate(() => new Promise((resolve, reject) => {
+            navigator.locks.request('omnireader-book-sources', () => new Promise(release => {
+                window.releaseLock = release;
+                resolve();
+            })).catch(reject);
+        }));
+        await page.reload();
+        await owner.waitForFunction(async () => (await navigator.locks.query()).pending.some(
+            lock => lock.name === 'omnireader-book-sources',
+        ));
+        await id('md-reader-content').waitFor();
+        await id('reader-exit-btn').click();
+        await id('nav-tab-shelf').click();
+        await page.waitForURL(/#\/shelf$/);
+        await page.reload();
+        await id('shelf-view').waitFor();
+        await id('nav-tab-notes').click();
+        await page.waitForURL(/#\/notes$/);
+        // Back must preserve a pending destination until the source lock is released.
+        for (const hash of ['#/library', '#/read/pending']) {
+            await page.evaluate(hash => history.replaceState({}, '', hash), hash);
+            await page.reload();
+            await id('nav-tab-notes').click();
+            await page.waitForURL(/#\/notes$/);
+            await page.evaluate(() => {
+                window.returned = false;
+                window.addEventListener('popstate', () => { window.returned = true; }, { once: true });
+            });
+            await page.goBack();
+            await page.waitForFunction(() => window.returned);
+            assert.equal(await page.evaluate(() => location.hash), hash);
+            await page.goForward();
+            await page.waitForURL(/#\/notes$/);
+        }
+        await owner.evaluate(async () => {
+            window.releaseLock();
+            await navigator.locks.request('omnireader-book-sources', () => {});
+        });
+        await id('notes-hub-view').waitFor();
+        assert.equal(new URL(page.url()).hash, '#/notes');
+        assert.equal(await id('reader-exit-btn').count(), 0);
+
+        // A damaged expired connection must not blank the workspace or disable local history.
+        await page.evaluate(() => new Promise((resolve, reject) => {
+            const req = indexedDB.open('omnireader_v2');
+            req.onerror = () => reject(req.error);
+            req.onsuccess = () => {
+                const db = req.result;
+                const tx = db.transaction('kv_settings', 'readwrite');
+                tx.objectStore('kv_settings').put({ key: 'book_sources_v1', value: [{
+                    id: 'expired', name: 'Private test source', kind: 'oblp-v1',
+                    baseUrl: location.origin, apiBaseUrl: location.origin + '/protocol/v1',
+                    authType: 'pairing_token', capabilities: ['catalog.read'], permissions: [],
+                    enabled: true, sessionExpired: true, persistWebSession: false,
+                }] });
+                tx.oncomplete = () => { db.close(); resolve(); };
+                tx.onabort = () => reject(tx.error);
+            };
+        }));
+        await page.evaluate(href => history.replaceState({}, '', href), bookUrl);
+        await page.reload();
+        await page.getByText(/部分服务未能启动|some services did not start/).first().waitFor();
+        assert.doesNotMatch(await page.locator('body').innerText(), /Private test source/);
+        await id('md-reader-content').waitFor();
+        await id('reader-exit-btn').click();
+        await id('nav-tab-notes').click();
+        await page.waitForURL(/#\/notes$/);
+        await page.goBack();
+        await page.waitForURL(/#\/desk$/);
+        await page.goForward();
+        await id('notes-hub-view').waitFor();
+        assert.deepEqual(errors, []);
+    } finally {
+        await context.close();
+    }
+}
+
+async function verifyLibraryStartup(browser, url) {
+    const errors = [];
+    const blank = async (context, version) => {
+        const owner = await context.newPage();
+        await owner.route('**/seed', route => route.fulfill({ contentType: 'text/html', body: '<title>test</title>' }));
+        await owner.goto(url + '/seed');
+        await owner.evaluate(v => new Promise((resolve, reject) => {
+            const req = indexedDB.open('omnireader_v2', v);
+            req.onupgradeneeded = () => req.result.createObjectStore('probe').put('preserved', 1);
+            req.onerror = () => reject(req.error);
+            req.onsuccess = () => {
+                window.heldDb = req.result;
+                resolve();
+            };
+        }), version);
+        return owner;
+    };
+    const readProbe = page => page.evaluate(() => new Promise((resolve, reject) => {
+        const req = indexedDB.open('omnireader_v2');
+        req.onerror = () => reject(req.error);
+        req.onsuccess = () => {
+            const db = req.result;
+            const item = db.transaction('probe').objectStore('probe').get(1);
+            item.onerror = () => reject(item.error);
+            item.onsuccess = () => resolve([db.version, item.result]);
+            db.close();
+        };
+    }));
+
+    for (const version of [3, 1]) {
+        const context = await browser.newContext({ serviceWorkers: 'block', locale: 'en-US' });
+        try {
+            const owner = await blank(context, version);
+            const page = await context.newPage();
+            page.on('pageerror', err => errors.push(err.message));
+            await page.goto(url);
+            const notice = page.getByTestId(version === 1 ? 'library-open-blocked' : 'library-open-error');
+            await notice.or(page.getByTestId('open-import-btn')).first().waitFor();
+            assert.equal(await page.getByTestId('open-import-btn').count(), 0);
+            assert.ok(await notice.isVisible());
+            if (version === 1) {
+                assert.match(await notice.innerText(), /close/i);
+                await owner.close();
+                await page.getByTestId('open-import-btn').waitFor();
+                assert.equal(await notice.count(), 0);
+                assert.deepEqual(await readProbe(page), [2, 'preserved']);
+            } else {
+                assert.match(await notice.innerText(), /data/i);
+                assert.deepEqual(await readProbe(page), [3, 'preserved']);
+            }
+        } finally {
+            await context.close();
+        }
+    }
+
+    const page = await browser.newPage({
+        serviceWorkers: 'block', locale: 'zh-CN', viewport: { width: 320, height: 568 },
+    });
+    page.on('pageerror', err => errors.push(err.message));
+    try {
+        await page.addInitScript(() => {
+            if (sessionStorage.getItem('retry')) return;
+            sessionStorage.setItem('retry', '1');
+            Object.defineProperty(window, 'indexedDB', {
+                get() { throw new DOMException('private storage detail', 'SecurityError'); },
+            });
+        });
+        await page.goto(url);
+        const notice = page.getByTestId('library-open-error');
+        await notice.waitFor();
+        assert.match(await notice.innerText(), /书库/);
+        assert.doesNotMatch(await notice.innerText(), /private storage detail/);
+        assert.equal(await page.getByTestId('mobile-import-btn').count(), 0);
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+        await notice.getByRole('button', { name: '重试' }).click();
+        await page.getByTestId('mobile-import-btn').waitFor();
+        assert.equal(await notice.count(), 0);
+    } finally {
+        await page.close();
+    }
+    assert.deepEqual(errors, []);
+}
+
 async function run() {
     const spa = await startSpaServer();
     const browser = await chromium.launch({
@@ -694,6 +873,8 @@ async function run() {
     const errors = [];
 
     try {
+        await verifyLibraryStartup(browser, spa.url);
+        await verifyLocalStartupRoutes(browser, spa.url);
         await verifyEpubPreview(browser, spa.url);
         await verifyLongParagraphPosition(browser, spa.url);
         await verifyShelfAndReadingHistory(browser, spa.url);

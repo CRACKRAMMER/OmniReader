@@ -1,13 +1,16 @@
 import { handleBack } from '@crackrammer/prism-design-react';
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { Button } from './components/ui/Button.tsx';
 import { ControlsProvider } from './components/ui/ControlsProvider.tsx';
 import { consumeSelectBack } from './components/ui/selectBack.ts';
 import { ToastViewport } from './components/ui/Toast.tsx';
 import { AppShell } from './components/workspace/AppShell.tsx';
 import { DeskView } from './components/workspace/DeskView.tsx';
 import type { SettingsCategory } from './components/workspace/SettingsModal.tsx';
+import { translate } from './i18n/index.ts';
 import { providerRegistry } from './providers/registry.ts';
 import { isAndroidRuntime, isTauriRuntime } from './providers/runtime.ts';
+import { onDatabaseBlocked } from './storage/db.ts';
 import { shallowEqual, useStore } from './stores/createStore.ts';
 import {
     computeUnifiedBooks,
@@ -35,13 +38,51 @@ import {
 import { pushToast } from './stores/toastStore.ts';
 import { syncAndroidSystemBars } from './services/deviceStatus.ts';
 import type { CollectionRecord, UnifiedBookItem, WorkspaceTab } from './types/index.ts';
-import { parseAppHash, syncRouteToHistory } from './utils/appRouter.ts';
+import { type AppRoute, parseAppHash, syncRouteToHistory } from './utils/appRouter.ts';
 import { buildImportedFontFaceCss } from './utils/readerCss.ts';
 
 function availableTab(tab: WorkspaceTab): WorkspaceTab {
     if (tab !== 'library') return tab;
     return syncStore.getState().sources.some(s => s.enabled && s.grantedCapabilities.includes('catalog.read'))
         ? 'library' : 'shelf';
+}
+
+type RouteReadiness = 'local' | 'sources' | 'catalog';
+
+// Return false only while startup may still make this destination available.
+function restoreHistoryRoute(route: AppRoute | null, ready: RouteReadiness): boolean {
+    const current = readerStore.getState().activeBookId;
+    if (route?.kind === 'tab' && route.tab === 'library' && ready === 'local') return false;
+    if (route?.kind === 'read') {
+        const exists = computeUnifiedBooks(libraryStore.getState()).some(
+            book => book.id === route.bookId && (book.hasLocalPayload || book.hasRemoteCopy),
+        );
+        if (exists || current === route.bookId) {
+            syncRouteToHistory(route, 'replace');
+            if (current !== route.bookId) void openBookInReader(route.bookId);
+            return true;
+        }
+        if (ready !== 'catalog') return false;
+    }
+
+    // Normalize inaccessible entries in place so Back can move past them.
+    const tab = availableTab(route?.kind === 'tab' ? route.tab :
+        route?.kind === 'read' ? libraryStore.getState().activeTab : 'desk');
+    syncRouteToHistory({ kind: 'tab', tab }, 'replace');
+    if (current) void closeReader();
+    if (libraryStore.getState().activeTab !== tab) setActiveWorkspaceTab(tab);
+    return true;
+}
+
+function recordNavigation(route: AppRoute) {
+    // Native Android Back must dismiss the top layer before leaving the WebView.
+    syncRouteToHistory(route, isTauriRuntime() && isAndroidRuntime() ? 'replace' : 'push');
+}
+
+function navigateToTab(tab: WorkspaceTab) {
+    // Re-selecting the visible tab also cancels a still-pending remote link.
+    recordNavigation({ kind: 'tab', tab });
+    setActiveWorkspaceTab(tab);
 }
 
 const ReaderWorkspace = lazy(() =>
@@ -74,6 +115,47 @@ const CollectionModal = lazy(() =>
         default: m.CollectionModal,
     })),
 );
+
+type LibraryStartup = 'opening' | 'blocked' | 'newer' | 'failed' | 'ready';
+
+function LibraryNotice({ state }: { state: Exclude<LibraryStartup, 'ready'> }) {
+    // The saved language can itself be inside the inaccessible database.
+    const language = navigator.language.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en';
+    const blocked = state === 'blocked';
+    const linux = isTauriRuntime() && !isAndroidRuntime() && /Linux/i.test(navigator.userAgent);
+    return (
+        <main
+            className="h-full flex overflow-auto bg-[var(--bg-canvas)] p-5 text-[var(--text-primary)]"
+            lang={language}
+            onDragOver={event => event.preventDefault()}
+            onDrop={event => event.preventDefault()}
+        >
+            {state === 'opening' ? (
+                <p role="status" className="m-auto text-sm text-[var(--text-muted)]">
+                    {translate(language, 'startup.opening')}
+                </p>
+            ) : (
+                <section
+                    className="m-auto w-full max-w-md space-y-4 rounded-2xl bg-[var(--bg-surface)] p-6 text-sm leading-relaxed"
+                    role={blocked ? 'status' : 'alert'}
+                    data-testid={blocked ? 'library-open-blocked' : 'library-open-error'}
+                >
+                    <h1 className="text-lg font-semibold">
+                        {translate(language, blocked ? 'startup.blocked' : 'startup.failed')}
+                    </h1>
+                    <p>{translate(language, blocked ? 'startup.closeOthers' :
+                        state === 'newer' ? 'startup.newer' : 'startup.recover')}</p>
+                    {!blocked && linux && <p>{translate(language, 'startup.linux')}</p>}
+                    {!blocked && (
+                        <Button variant="primary" onClick={() => window.location.reload()}>
+                            {translate(language, 'common.retry')}
+                        </Button>
+                    )}
+                </section>
+            )}
+        </main>
+    );
+}
 
 function BookDetailDrawerHost({
     bookId,
@@ -154,39 +236,58 @@ export function App() {
     }>({ open: false, editing: null });
     const [detailBookId, setDetailBookId] = useState<string | null>(null);
     const bootedRef = useRef(false);
+    const [startup, setStartup] = useState<LibraryStartup>('opening');
 
     // Hydrate IndexedDB stores + book sources + optional OAuth callback + background sync on startup
     useEffect(() => {
         startReadingLifecycle();
         let cancelled = false;
+        const unsubscribe = onDatabaseBlocked(() => setStartup('blocked'));
+        let ready: RouteReadiness = 'local';
+        let pending: { hash: string; tab: WorkspaceTab; bookId: string | null } | null = null;
+        const followLocation = () => {
+            const { hash } = window.location;
+            pending = restoreHistoryRoute(parseAppHash(hash), ready) ? null : {
+                hash,
+                tab: libraryStore.getState().activeTab,
+                bookId: readerStore.getState().activeBookId,
+            };
+        };
+        const resumeNavigation = (stage: RouteReadiness) => {
+            ready = stage;
+            if (cancelled || !pending) return;
+            if (pending.hash === window.location.hash &&
+                pending.tab === libraryStore.getState().activeTab &&
+                pending.bookId === readerStore.getState().activeBookId) {
+                followLocation();
+            } else {
+                pending = null;
+            }
+        };
         const boot = async () => {
-            await Promise.all([hydrateLocalLibrary(), hydrateReaderStore()]);
+            try {
+                await Promise.all([hydrateLocalLibrary(), hydrateReaderStore()]);
+            } catch (error) {
+                if (!cancelled) {
+                    const newer = error instanceof DOMException && error.name === 'VersionError';
+                    setStartup(newer ? 'newer' : 'failed');
+                }
+                return;
+            } finally {
+                unsubscribe();
+            }
             if (cancelled) return;
+            // A different tab can hold the source lock. Local navigation must not wait for it.
+            bootedRef.current = true;
+            window.addEventListener('popstate', followLocation);
+            followLocation();
+            setStartup('ready');
+
             await hydrateReadingStats();
             if (cancelled) return;
             await hydrateSyncStore();
             if (cancelled) return;
-
-            const initialRoute =
-                typeof window !== 'undefined' ? parseAppHash(window.location.hash) : null;
-            let deferredBookRouteId: string | null = null;
-            if (initialRoute?.kind === 'tab') {
-                const tab = availableTab(initialRoute.tab);
-                syncRouteToHistory({ kind: 'tab', tab }, 'replace');
-                setActiveWorkspaceTab(tab);
-            } else if (initialRoute?.kind === 'read') {
-                const existsLocally = libraryStore
-                    .getState()
-                    .localMetas.some(m => m.id === initialRoute.bookId && m.hasLocalPayload);
-                if (existsLocally) {
-                    void openBookInReader(initialRoute.bookId);
-                } else {
-                    deferredBookRouteId = initialRoute.bookId;
-                }
-            } else {
-                syncRouteToHistory({ kind: 'tab', tab: libraryStore.getState().activeTab }, 'replace');
-            }
-            bootedRef.current = true;
+            resumeNavigation('sources');
 
             const searchParams =
                 typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
@@ -235,74 +336,28 @@ export function App() {
                 if (providerRegistry.getActiveSyncProvider()) {
                     tasks.push(syncNow({ refreshCatalog: false, automatic: true }));
                 }
-                void Promise.allSettled(tasks).then(() => {
-                    if (cancelled || !deferredBookRouteId || readerStore.getState().activeBookId) {
-                        return;
-                    }
-                    const currentHashRoute = parseAppHash(window.location.hash);
-                    if (
-                        currentHashRoute?.kind !== 'read' ||
-                        currentHashRoute.bookId !== deferredBookRouteId
-                    ) {
-                        return;
-                    }
-                    const existsNow = computeUnifiedBooks(libraryStore.getState()).some(
-                        b => b.id === deferredBookRouteId,
-                    );
-                    if (existsNow) {
-                        void openBookInReader(deferredBookRouteId);
-                    } else {
-                        syncRouteToHistory({ kind: 'tab', tab: availableTab(libraryStore.getState().activeTab) }, 'replace');
-                    }
-                });
-            } else if (deferredBookRouteId && !readerStore.getState().activeBookId) {
-                const route = parseAppHash(window.location.hash);
-                if (route?.kind === 'read' && route.bookId === deferredBookRouteId) {
-                    syncRouteToHistory({ kind: 'tab', tab: availableTab(libraryStore.getState().activeTab) }, 'replace');
-                }
+                await Promise.allSettled(tasks);
             }
         };
-        void boot();
+        void boot().finally(() => resumeNavigation('catalog')).catch(() => {
+            if (!cancelled) {
+                pushToast(translate(readerStore.getState().preferences.locale, 'startup.incomplete'), 'error');
+            }
+        });
         return () => {
             cancelled = true;
+            unsubscribe();
+            window.removeEventListener('popstate', followLocation);
         };
     }, []);
 
     // Sync workspace tab / open book with browser History API
     useEffect(() => {
         if (!bootedRef.current) return;
-        syncRouteToHistory(
+        recordNavigation(
             activeBookId ? { kind: 'read', bookId: activeBookId } : { kind: 'tab', tab: activeTab },
-            // Native Android Back must dismiss the top layer before navigating away.
-            // A WebView history entry lets system Back bypass the app's layer stack.
-            isTauriRuntime() && isAndroidRuntime() ? 'replace' : 'push',
         );
     }, [activeTab, activeBookId]);
-
-    useEffect(() => {
-        const onPopState = () => {
-            if (!bootedRef.current) return;
-            const route = parseAppHash(window.location.hash);
-            const current = readerStore.getState().activeBookId;
-            if (route?.kind === 'read') {
-                const exists = computeUnifiedBooks(libraryStore.getState()).some(b => b.id === route.bookId);
-                if (exists || current === route.bookId) {
-                    syncRouteToHistory(route, 'replace');
-                    if (current !== route.bookId) void openBookInReader(route.bookId);
-                    return;
-                }
-            }
-
-            // Normalize inaccessible entries in place so Back can move past them.
-            const tab = availableTab(route?.kind === 'tab' ? route.tab :
-                route?.kind === 'read' ? libraryStore.getState().activeTab : 'desk');
-            syncRouteToHistory({ kind: 'tab', tab }, 'replace');
-            if (current) void closeReader();
-            if (libraryStore.getState().activeTab !== tab) setActiveWorkspaceTab(tab);
-        };
-        window.addEventListener('popstate', onPopState);
-        return () => window.removeEventListener('popstate', onPopState);
-    }, []);
 
     // Sync document theme, Android system bars & language
     useEffect(() => {
@@ -370,6 +425,14 @@ export function App() {
         };
     }, [activeBookTitle]);
 
+    if (startup !== 'ready') {
+        return (
+            <ControlsProvider theme={theme} locale={locale}>
+                <LibraryNotice state={startup} />
+            </ControlsProvider>
+        );
+    }
+
     return (
         <ControlsProvider theme={theme} locale={locale}>
             {fontFaceCss ? <style id="or-imported-fonts">{fontFaceCss}</style> : null}
@@ -386,6 +449,7 @@ export function App() {
                 </Suspense>
             ) : (
                 <AppShell
+                    onSwitchTab={navigateToTab}
                     onOpenSettings={() => openSettings('general')}
                     onOpenCollectionModal={handleOpenCollectionModal}
                     importOpen={importOpen}
@@ -405,7 +469,7 @@ export function App() {
                                 onOpenDetail={handleOpenDetail}
                                 onOpenImport={() => openImport()}
                                 onOpenSettings={() => openSettings('sources')}
-                                onSwitchTab={setActiveWorkspaceTab}
+                                onSwitchTab={navigateToTab}
                             />
                         ) : activeTab === 'shelf' ? (
                             <ShelfView
@@ -455,7 +519,7 @@ export function App() {
                         onOpenLibrary={sourceId => {
                             setSettingsOpen(false);
                             setLibrarySourceFilter(sourceId || 'all');
-                            setActiveWorkspaceTab('library');
+                            navigateToTab('library');
                         }}
                     />
                 </Suspense>

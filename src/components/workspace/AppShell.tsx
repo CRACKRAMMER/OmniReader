@@ -55,6 +55,7 @@ import { Select } from '../ui/Select.tsx';
 
 export function AppShell({
     children,
+    onSwitchTab,
     onOpenSettings,
     onOpenCollectionModal,
     importOpen,
@@ -62,6 +63,7 @@ export function AppShell({
     importPreset = null,
 }: {
     children: ReactNode;
+    onSwitchTab: (tab: WorkspaceTab) => void;
     onOpenSettings: () => void;
     onOpenCollectionModal: (editing: CollectionRecord | null) => void;
     importOpen: boolean;
@@ -467,7 +469,7 @@ export function AppShell({
                                 <button
                                     key={item.id}
                                     type="button"
-                                    onClick={() => setActiveWorkspaceTab(item.id)}
+                                    onClick={() => onSwitchTab(item.id)}
                                     data-testid={`nav-tab-${item.id}`}
                                     className={`flex items-center gap-2.5 px-3 py-2 rounded-xl text-sm font-medium transition-colors cursor-pointer ${
                                         active
@@ -503,7 +505,7 @@ export function AppShell({
                                 type="button"
                                 onClick={() => {
                                     setLibraryFilters({ collectionId: col.id });
-                                    setActiveWorkspaceTab('shelf');
+                                    onSwitchTab('shelf');
                                 }}
                                 className={`flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs text-left truncate cursor-pointer ${
                                     activeTab === 'shelf' && filters.collectionId === col.id
@@ -669,7 +671,7 @@ export function AppShell({
                         <button
                             key={item.id}
                             type="button"
-                            onClick={() => setActiveWorkspaceTab(item.id)}
+                            onClick={() => onSwitchTab(item.id)}
                             data-testid={`mobile-nav-${item.id}`}
                             className={`flex flex-col items-center justify-center py-2 px-1 min-w-0 gap-0.5 text-[11px] font-medium cursor-pointer ${
                                 active ? 'text-[var(--accent)]' : 'text-[var(--text-secondary)]'

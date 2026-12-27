@@ -16,6 +16,12 @@ export const STORES = {
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 const resetListeners = new Set<() => void>();
+const blockedListeners = new Set<() => void>();
+
+export function onDatabaseBlocked(listener: () => void): () => void {
+    blockedListeners.add(listener);
+    return () => { blockedListeners.delete(listener); };
+}
 
 export function onDbReset(listener: () => void): void {
     resetListeners.add(listener);
@@ -43,6 +49,10 @@ export function openV2Database(): Promise<IDBDatabase> {
     if (dbPromise) return dbPromise;
     dbPromise = new Promise((resolve, reject) => {
         const request = requireIndexedDb().open(DB_NAME, DB_VERSION);
+        // The same request continues once all connections using the older schema close.
+        request.onblocked = () => {
+            for (const listener of blockedListeners) listener();
+        };
         request.onupgradeneeded = event => {
             const db = request.result;
             const tx = request.transaction!;
