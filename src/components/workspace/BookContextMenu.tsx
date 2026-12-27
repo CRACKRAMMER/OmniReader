@@ -375,6 +375,7 @@ export function BookContextMenu({
                                           author={target.book.author}
                                           format={target.book.format}
                                           localCoverBlob={target.book.localCoverBlob}
+                                          hasLocalCover={target.book.hasLocalCover}
                                           hasRemoteCover={target.book.hasRemoteCover}
                                           updatedAt={target.book.updatedAt}
                                           compact

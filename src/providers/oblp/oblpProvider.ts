@@ -24,7 +24,7 @@ import {
     type SyncProvider,
 } from '../types.ts';
 
-const MAX_COVER_CACHE_ENTRIES = 128;
+const MAX_COVER_CACHE_ENTRIES = 512;
 const TOKEN_PREEMPTIVE_REFRESH_MS = 60_000;
 const MAX_DOWNLOAD_BYTES = 105 * 1024 * 1024;
 const MAX_COVER_BYTES = 12 * 1024 * 1024;
@@ -96,6 +96,7 @@ export interface OblpPairingResult {
 }
 
 export interface OblpProviderCallbacks {
+    assertCurrent?: () => Promise<void>;
     onUnauthorized?: (sourceId: string) => void;
     onCredentialUpdated?: (credential: SourceCredentialEntry) => void | Promise<void>;
 }
@@ -157,7 +158,7 @@ export class OblpV1Provider implements CatalogProvider, SyncProvider {
 
     // LRU map: most-recently-used entries are moved to the end.
     private readonly coverCache = new Map<string, { key: string; url: string }>();
-    private readonly coverInflight = new Map<string, Promise<string | null>>();
+    private readonly coverInflight = new Map<string, { key: string; promise: Promise<string | null> }>();
     private refreshInFlight: Promise<SourceCredentialEntry | null> | null = null;
 
     constructor(
@@ -260,7 +261,7 @@ export class OblpV1Provider implements CatalogProvider, SyncProvider {
     }
 
     private async refreshAccessToken(): Promise<SourceCredentialEntry | null> {
-        if (!this.canRefreshOAuth()) return null;
+        if (this.disposed || !this.canRefreshOAuth()) return null;
         if (this.refreshInFlight) return this.refreshInFlight;
 
         const oauth = this.config.oauthConfig!;
@@ -268,12 +269,15 @@ export class OblpV1Provider implements CatalogProvider, SyncProvider {
 
         this.refreshInFlight = (async () => {
             try {
+                await this.callbacks.assertCurrent?.();
+                if (this.disposed) return null;
                 const token = await refreshOAuthToken({
                     tokenUrl: oauth.tokenUrl,
                     clientId: oauth.clientId,
                     refreshToken: current.refresh_token!,
                     fetchImpl: this.fetchImpl,
                 });
+                if (this.disposed) return null;
                 const next: SourceCredentialEntry = {
                     ...current,
                     access_token: token.access_token,
@@ -281,8 +285,9 @@ export class OblpV1Provider implements CatalogProvider, SyncProvider {
                     expires_at: token.expires_at,
                     updated_at: Date.now(),
                 };
-                this.credential = next;
                 await this.callbacks.onCredentialUpdated?.(next);
+                if (this.disposed) return null;
+                this.credential = next;
                 return next;
             } catch {
                 return null;
@@ -302,9 +307,9 @@ export class OblpV1Provider implements CatalogProvider, SyncProvider {
 
     private async requestRaw(
         path: string,
-        init: RequestInit & { overrideToken?: string; skipAuth?: boolean; retried?: boolean } = {},
+        init: RequestInit & { overrideToken?: string; skipAuth?: boolean; retried?: boolean; canSend?: () => Promise<boolean> } = {},
     ): Promise<Response> {
-        const { overrideToken, skipAuth, retried, headers: customHeaders, ...rest } = init;
+        const { overrideToken, skipAuth, retried, canSend, headers: customHeaders, ...rest } = init;
         const headers = new Headers(customHeaders);
 
         if (!skipAuth) {
@@ -324,14 +329,18 @@ export class OblpV1Provider implements CatalogProvider, SyncProvider {
             }
         }
 
+        await this.callbacks.assertCurrent?.();
+        if (this.disposed) throw new Error('Book source disconnected');
+        if (canSend && !await canSend()) throw new Error('Sync paused');
         const res = await this.fetchImpl(this.buildEndpointUrl(path), {
             ...rest,
             headers,
         });
 
-        if (res.status === 401 && !overrideToken && !skipAuth && !retried && this.canRefreshOAuth()) {
+        await this.callbacks.assertCurrent?.();
+        if (res.status === 401 && !overrideToken && !skipAuth && !retried && !this.disposed && this.canRefreshOAuth()) {
             const refreshed = await this.refreshAccessToken();
-            if (refreshed?.access_token) {
+            if (refreshed?.access_token && !this.disposed) {
                 return this.requestRaw(path, { ...init, retried: true });
             }
         }
@@ -339,7 +348,8 @@ export class OblpV1Provider implements CatalogProvider, SyncProvider {
         if (!res.ok) {
             const rawText = await res.text().catch(() => '');
             const err = parseProtocolError(res.status, rawText, res.headers.get('Retry-After'));
-            if (res.status === 401 && !overrideToken && !skipAuth) {
+            await this.callbacks.assertCurrent?.();
+            if (res.status === 401 && !overrideToken && !skipAuth && !this.disposed) {
                 this.config = { ...this.config, sessionExpired: true };
                 this.callbacks.onUnauthorized?.(this.config.id);
             }
@@ -350,7 +360,7 @@ export class OblpV1Provider implements CatalogProvider, SyncProvider {
 
     private async requestJson<T>(
         path: string,
-        init: RequestInit & { overrideToken?: string; skipAuth?: boolean } = {},
+        init: RequestInit & { overrideToken?: string; skipAuth?: boolean; canSend?: () => Promise<boolean> } = {},
     ): Promise<T> {
         const res = await this.requestRaw(path, init);
         if (res.status === 204) return undefined as T;
@@ -631,6 +641,8 @@ export class OblpV1Provider implements CatalogProvider, SyncProvider {
         if (!this.hasCustomFetch && typeof XMLHttpRequest !== 'undefined') {
             const uploadOnce = async (retried: boolean): Promise<CatalogBook> => {
                 const token = await this.ensureFreshToken();
+                await this.callbacks.assertCurrent?.();
+                if (this.disposed) throw new Error('Book source disconnected');
                 const url = this.buildEndpointUrl('/books/upload');
                 const form = buildForm();
                 return new Promise<CatalogBook>((resolve, reject) => {
@@ -665,12 +677,14 @@ export class OblpV1Provider implements CatalogProvider, SyncProvider {
                             }
                             return;
                         }
-                        if (xhr.status === 401 && !retried && this.canRefreshOAuth()) {
+                        if (xhr.status === 401 && !retried && !this.disposed && this.canRefreshOAuth()) {
                             void this.refreshAccessToken().then(refreshed => {
-                                if (refreshed?.access_token) {
+                                if (refreshed?.access_token && !this.disposed) {
                                     void uploadOnce(true).then(resolve, reject);
                                 } else {
-                                    this.callbacks.onUnauthorized?.(this.config.id);
+                                    if (!this.disposed) {
+                                        this.callbacks.onUnauthorized?.(this.config.id);
+                                    }
                                     reject(
                                         parseProtocolError(
                                             xhr.status,
@@ -687,7 +701,7 @@ export class OblpV1Provider implements CatalogProvider, SyncProvider {
                             xhr.responseText,
                             xhr.getResponseHeader('Retry-After'),
                         );
-                        if (xhr.status === 401) {
+                        if (xhr.status === 401 && !this.disposed) {
                             this.callbacks.onUnauthorized?.(this.config.id);
                         }
                         reject(err);
@@ -750,25 +764,50 @@ export class OblpV1Provider implements CatalogProvider, SyncProvider {
     }
 
     private disposed = false;
+    private coverRefCounts = new Map<string, number>();
 
-    private touchCoverCache(remoteId: string, entry: { key: string; url: string }): void {
-        if (this.coverCache.has(remoteId)) {
-            this.coverCache.delete(remoteId);
-        }
-        this.coverCache.set(remoteId, entry);
-        // Keep a generous cache window (512) so mounted covers during large-catalog scrolling aren't revoked underneath <img>
-        while (this.coverCache.size > Math.max(MAX_COVER_CACHE_ENTRIES, 512)) {
-            const oldestKey = this.coverCache.keys().next().value;
-            if (!oldestKey) break;
-            const oldest = this.coverCache.get(oldestKey);
-            if (oldest && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+    private trimCoverCache(): void {
+        if (this.coverCache.size <= MAX_COVER_CACHE_ENTRIES) return;
+        for (const [oldestKey, oldest] of Array.from(this.coverCache.entries())) {
+            if (this.coverCache.size <= MAX_COVER_CACHE_ENTRIES) break;
+            if ((this.coverRefCounts.get(oldestKey) ?? 0) > 0) continue;
+            if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
                 URL.revokeObjectURL(oldest.url);
             }
             this.coverCache.delete(oldestKey);
         }
     }
 
+    retainCover(remoteId: string): void {
+        this.coverRefCounts.set(remoteId, (this.coverRefCounts.get(remoteId) ?? 0) + 1);
+        const existing = this.coverCache.get(remoteId);
+        if (existing) {
+            this.coverCache.delete(remoteId);
+            this.coverCache.set(remoteId, existing);
+        }
+    }
+
+    releaseCover(remoteId: string): void {
+        const next = (this.coverRefCounts.get(remoteId) ?? 0) - 1;
+        if (next <= 0) {
+            this.coverRefCounts.delete(remoteId);
+            this.trimCoverCache();
+        } else {
+            this.coverRefCounts.set(remoteId, next);
+        }
+    }
+
+    private touchCoverCache(remoteId: string, entry: { key: string; url: string }): void {
+        if (this.coverCache.has(remoteId)) {
+            this.coverCache.delete(remoteId);
+        }
+        this.coverCache.set(remoteId, entry);
+        // Keep a generous ref-counted LRU window (512) so mounted covers during large-catalog scrolling aren't revoked underneath <img>
+        this.trimCoverCache();
+    }
+
     evictCover(remoteId: string): void {
+        this.coverInflight.delete(remoteId);
         const existing = this.coverCache.get(remoteId);
         if (existing) {
             if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
@@ -785,6 +824,7 @@ export class OblpV1Provider implements CatalogProvider, SyncProvider {
             }
         }
         this.coverCache.clear();
+        this.coverRefCounts.clear();
         this.coverInflight.clear();
     }
 
@@ -802,10 +842,10 @@ export class OblpV1Provider implements CatalogProvider, SyncProvider {
             this.touchCoverCache(remoteId, existing);
             return existing.url;
         }
-        const inflight = this.coverInflight.get(cacheKey);
-        if (inflight) return inflight;
+        const inflight = this.coverInflight.get(remoteId);
+        if (inflight?.key === cacheKey) return inflight.promise;
 
-        const promise = (async () => {
+        const promise: Promise<string | null> = Promise.resolve().then(async () => {
             try {
                 const res = await this.requestRaw(
                     `/books/${encodeURIComponent(remoteId)}/cover`,
@@ -822,12 +862,8 @@ export class OblpV1Provider implements CatalogProvider, SyncProvider {
                 const safeCopy = new Uint8Array(bytes.byteLength);
                 safeCopy.set(bytes);
                 const blob = new Blob([safeCopy], { type: contentType });
-                if (this.disposed) return null;
+                if (this.disposed || this.coverInflight.get(remoteId)?.promise !== promise) return null;
                 const objUrl = URL.createObjectURL(blob);
-                if (this.disposed) {
-                    URL.revokeObjectURL(objUrl);
-                    return null;
-                }
                 const prev = this.coverCache.get(remoteId);
                 if (prev) URL.revokeObjectURL(prev.url);
                 this.touchCoverCache(remoteId, { key: cacheKey, url: objUrl });
@@ -835,11 +871,11 @@ export class OblpV1Provider implements CatalogProvider, SyncProvider {
             } catch {
                 return null;
             } finally {
-                this.coverInflight.delete(cacheKey);
+                if (this.coverInflight.get(remoteId)?.promise === promise) this.coverInflight.delete(remoteId);
             }
-        })();
+        });
 
-        this.coverInflight.set(cacheKey, promise);
+        this.coverInflight.set(remoteId, { key: cacheKey, promise });
         return promise;
     }
 
@@ -864,8 +900,9 @@ export class OblpV1Provider implements CatalogProvider, SyncProvider {
         since_seq: number;
         limit?: number;
         changes: SyncChangesPayload;
-    }): Promise<SyncResponse> {
+    }, canSend?: () => Promise<boolean>): Promise<SyncResponse> {
         return this.requestJson<SyncResponse>('/sync', {
+            canSend,
             method: 'POST',
             body: JSON.stringify(body),
         });

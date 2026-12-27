@@ -1,10 +1,9 @@
-import { useMemo, useState, type DragEvent } from 'react';
+import { useMemo, useState } from 'react';
 import { useI18n } from '../../i18n/index.ts';
 import { useStore } from '../../stores/createStore.ts';
 import {
     computeShelfBooks,
     computeUnifiedBooks,
-    importWebFiles,
     libraryStore,
 } from '../../stores/libraryStore.ts';
 import {
@@ -14,7 +13,6 @@ import {
     updateReaderPreferences,
 } from '../../stores/readerStore.ts';
 import { formatDurationCompact, statsStore } from '../../stores/statsStore.ts';
-import { pushToast } from '../../stores/toastStore.ts';
 import type {
     AnnotationRecord,
     ShelfColumns,
@@ -46,7 +44,6 @@ export function DeskView({
     const lib = useStore(libraryStore);
     const { allAnnotations, preferences } = useStore(readerStore);
     const stats = useStore(statsStore);
-    const [dragging, setDragging] = useState(false);
     const [contextTarget, setContextTarget] = useState<BookContextTarget | null>(null);
     const { getTriggerProps } = useBookContextTrigger(setContextTarget);
     const shelfColumns: ShelfColumns = preferences.shelfColumns ?? 3;
@@ -77,50 +74,21 @@ export function DeskView({
 
     const recentNotes = useMemo(() => allAnnotations.slice(0, 5), [allAnnotations]);
 
-    const handleDrop = async (e: DragEvent<HTMLDivElement>) => {
-        e.preventDefault();
-        setDragging(false);
-        const files = Array.from(e.dataTransfer.files).filter(f =>
-            /\.(txt|md|markdown|epub|pdf)$/i.test(f.name),
-        );
-        if (!files.length) return;
-        try {
-            const imported = await importWebFiles(files);
-            pushToast(t('import.done', { count: imported.length }), 'success');
-        } catch (err) {
-            pushToast(err instanceof Error ? err.message : 'Import failed', 'error');
-        }
-    };
-
     const handleJumpToAnnotation = async (ann: AnnotationRecord) => {
+        if (!booksById.has(ann.bookId)) return;
         const opened = await openBookInReader(ann.bookId);
         if (opened) {
-            navigateReaderTo(ann.locator, { recordHistory: false, immediate: true });
+            navigateReaderTo(ann.locator, {
+                recordHistory: true,
+                immediate: false,
+                explicitBlock: true,
+                preserveProgress: true,
+            });
         }
     };
 
     return (
-        <div
-            className="flex flex-col gap-6 relative"
-            data-testid="desk-view"
-            onDragOver={e => {
-                e.preventDefault();
-                setDragging(true);
-            }}
-            onDragLeave={e => {
-                if (!e.currentTarget.contains(e.relatedTarget as Node)) {
-                    setDragging(false);
-                }
-            }}
-            onDrop={e => void handleDrop(e)}
-        >
-            {dragging ? (
-                <div className="fixed inset-0 z-40 flex items-center justify-center bg-[var(--bg-overlay)] backdrop-blur-xs pointer-events-none">
-                    <div className="rounded-2xl bg-[var(--bg-surface)] border-2 border-dashed border-[var(--accent)] px-8 py-6 text-base font-medium text-[var(--text-primary)] shadow-[var(--shadow-float)]">
-                        {t('desk.dropHint')}
-                    </div>
-                </div>
-            ) : null}
+        <div className="flex flex-col gap-6 relative" data-testid="desk-view">
 
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
                 <section
@@ -140,6 +108,7 @@ export function DeskView({
                                     author={heroBook.author}
                                     format={heroBook.format}
                                     localCoverBlob={heroBook.localCoverBlob}
+                                    hasLocalCover={heroBook.hasLocalCover}
                                     hasRemoteCover={heroBook.hasRemoteCover}
                                     updatedAt={heroBook.updatedAt}
                                     compact
@@ -254,7 +223,7 @@ export function DeskView({
                     <div className="grid grid-cols-3 gap-2 pt-3 border-t border-[var(--border-subtle)] text-center">
                         <div>
                             <div className="text-base font-bold text-[var(--text-primary)] tabular-nums">
-                                {stats.statusCounts.totalBooks}
+                                {shelfBooks.length}
                             </div>
                             <div className="text-[11px] text-[var(--text-muted)]">
                                 {t('nav.shelf')}
@@ -359,6 +328,7 @@ export function DeskView({
                                                 author={book.author}
                                                 format={book.format}
                                                 localCoverBlob={book.localCoverBlob}
+                                                hasLocalCover={book.hasLocalCover}
                                                 hasRemoteCover={book.hasRemoteCover}
                                                 updatedAt={book.updatedAt}
                                                 compact={compact}
@@ -372,14 +342,16 @@ export function DeskView({
                                     </div>
 
                                     <div className="flex items-start justify-between gap-0.5 px-0.5">
-                                        <div className="min-w-0">
-                                            <div
-                                                className={`${
+                                        <div className="min-w-0 flex-1">
+                                            <button
+                                                type="button"
+                                                onClick={() => onOpenBook(book.id)}
+                                                className={`block w-full min-w-0 text-left cursor-pointer hover:text-[var(--accent)] transition-colors ${
                                                     shelfColumns === 4 ? 'text-[11px]' : 'text-xs'
-                                                } font-semibold text-[var(--text-primary)] truncate`}
+                                                } font-semibold text-[var(--text-primary)]`}
                                             >
-                                                {book.title}
-                                            </div>
+                                                <span className="block truncate">{book.title}</span>
+                                            </button>
                                             <div className="text-[10px] text-[var(--text-muted)] truncate tabular-nums">
                                                 {Math.round(book.progressPercentage * 100)}%
                                             </div>
@@ -428,20 +400,28 @@ export function DeskView({
                                 <button
                                     key={ann.id}
                                     type="button"
+                                    disabled={!book}
                                     onClick={() => void handleJumpToAnnotation(ann)}
-                                    className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-4 text-left shadow-[var(--shadow-card)] hover:border-[var(--accent)] transition-colors cursor-pointer flex flex-col gap-2"
+                                    className={`rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-4 text-left shadow-[var(--shadow-card)] transition-colors flex flex-col gap-2 ${
+                                        book
+                                            ? 'hover:border-[var(--accent)] cursor-pointer'
+                                            : 'opacity-70 cursor-not-allowed'
+                                    }`}
                                 >
                                     <div className="flex items-center justify-between gap-2 w-full">
                                         <span className="text-xs font-semibold text-[var(--text-primary)] truncate">
-                                            {book?.title ?? ann.bookId}
+                                            {book ? book.title : t('common.deletedBook')}
                                         </span>
-                                        <Badge>{Math.round(ann.locator.percentage * 100)}%</Badge>
+                                        <div className="flex items-center gap-1.5 shrink-0">
+                                            {!book ? <Badge>{t('common.deletedBook')}</Badge> : null}
+                                            <Badge>{Math.round(ann.locator.percentage * 100)}%</Badge>
+                                        </div>
                                     </div>
                                     <div
                                         className="pl-2.5 border-l-2 text-xs text-[var(--text-secondary)] line-clamp-2 leading-relaxed"
                                         style={{ borderColor: colorVar }}
                                     >
-                                        {ann.quote || ann.note || 'Bookmark'}
+                                        {ann.quote || ann.note || t('notes.bookmarkLabel')}
                                     </div>
                                 </button>
                             );

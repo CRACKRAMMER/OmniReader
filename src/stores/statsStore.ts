@@ -160,23 +160,47 @@ let prevLibSnapshot = {
     remoteCatalogs: libraryStore.getState().remoteCatalogs,
     progressMap: libraryStore.getState().progressMap,
     syncedBookStates: libraryStore.getState().syncedBookStates,
+    activeTab: libraryStore.getState().activeTab,
 };
+let progressStale = false;
 
 libraryStore.subscribe(() => {
     const lib = libraryStore.getState();
-    if (
-        lib.localMetas === prevLibSnapshot.localMetas &&
-        lib.remoteCatalogs === prevLibSnapshot.remoteCatalogs &&
-        lib.progressMap === prevLibSnapshot.progressMap &&
-        lib.syncedBookStates === prevLibSnapshot.syncedBookStates
-    ) {
+    const coreChanged =
+        lib.localMetas !== prevLibSnapshot.localMetas ||
+        lib.remoteCatalogs !== prevLibSnapshot.remoteCatalogs ||
+        lib.syncedBookStates !== prevLibSnapshot.syncedBookStates;
+    const progressChanged = lib.progressMap !== prevLibSnapshot.progressMap;
+    const enteredStats = lib.activeTab === 'stats' && prevLibSnapshot.activeTab !== 'stats';
+
+    if (!coreChanged && !progressChanged && !enteredStats) {
         return;
     }
+
+    // Avoid O(books + sessions) stats re-aggregation on every 350ms reading progress tick
+    // while the user is not viewing the Stats tab; flush immediately on tab switch or core change.
+    if (!coreChanged && progressChanged && lib.activeTab !== 'stats') {
+        progressStale = true;
+        prevLibSnapshot = {
+            ...prevLibSnapshot,
+            progressMap: lib.progressMap,
+            activeTab: lib.activeTab,
+        };
+        return;
+    }
+
+    if (enteredStats && !progressStale && !coreChanged && !progressChanged) {
+        prevLibSnapshot = { ...prevLibSnapshot, activeTab: lib.activeTab };
+        return;
+    }
+
+    progressStale = false;
     prevLibSnapshot = {
         localMetas: lib.localMetas,
         remoteCatalogs: lib.remoteCatalogs,
         progressMap: lib.progressMap,
         syncedBookStates: lib.syncedBookStates,
+        activeTab: lib.activeTab,
     };
     const current = statsStore.getState();
     const unified = computeUnifiedBooks(lib);

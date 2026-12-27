@@ -437,9 +437,14 @@ export async function parseEpub(
         }
 
         const textLines: string[] = [];
+        const blockStarts: number[] = [];
+        let textOffset = 0;
         for (const [index, block] of blocks.entries()) {
             block.setAttribute('data-block-index', String(index));
-            textLines.push(block.textContent || '');
+            const text = block.textContent || '';
+            blockStarts.push(textOffset);
+            textLines.push(text);
+            textOffset += text.length + 1;
         }
 
         const purifier =
@@ -467,6 +472,7 @@ export async function parseEpub(
             css: cssParts.join('\n'),
             html: cleanHtml,
             text: chapterText,
+            blockStarts,
             assetPaths: Array.from(chapterAssets),
             linear: isLinear,
         };

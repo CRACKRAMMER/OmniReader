@@ -1,3 +1,4 @@
+export { isNearbyBookmark } from '../utils/bookmarks.ts';
 import { bookStateTime } from '../storage/bookState.ts';
 import type {
     AnnotationRecord,
@@ -25,8 +26,11 @@ import {
     getReadingProgress,
     listAllAnnotations,
     listBookAnnotations,
-    listImportedFonts,
+    loadReaderBootstrapSnapshot,
+    editAnnotation,
     putAnnotation,
+    restoreDeletedAnnotation,
+    toggleStoredBookmark,
     patchExistingBook,
     putReadingProgress,
     saveImportedFonts,
@@ -36,7 +40,7 @@ import {
 } from '../storage/repositories.ts';
 import { buildSearchableChapters } from '../services/bookImporter.ts';
 import { ensureScriptConverter, hasCjkCharacters } from '../services/chineseScript.ts';
-import { searchBookChapters } from '../utils/search.ts';
+import { searchBookChapters, type SearchableChapter } from '../utils/search.ts';
 import {
     mapPresetToWorkspaceTheme,
     mapWorkspaceThemeToDefaultPreset,
@@ -62,6 +66,7 @@ export type ReaderSettingsTab = 'layout' | 'theme' | 'screen' | 'toolbar';
 export interface ReaderNavigationCommand {
     nonce: number;
     locator: ReadingLocator;
+    explicitBlock?: boolean;
 }
 
 export interface ReaderState {
@@ -121,16 +126,29 @@ let navNonce = 0;
 let searchNonce = 0;
 let searchWorker: Worker | null = null;
 let indexedWorkerSignature = '';
+let activeSearchCancel: (() => void) | null = null;
 let progressFlushTimer: ReturnType<typeof setTimeout> | null = null;
 let lastLibraryProgressPushMs = 0;
 let pendingProgressRecord: ReadingProgressRecord | null = null;
 let prefPersistTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingPrefsToPersist: ReaderPreferences | null = null;
+let preferencesWrite: Promise<void> | null = null;
+let progressWrite: Promise<void> | null = null;
+let previewBookId: BookId | null = null;
 let readingLifecycleStarted = false;
 let trackerPaused = false;
 let trackerSliceStartMs = 0;
 let trackerLastActivityMs = 0;
 let trackerInterval: ReturnType<typeof setInterval> | null = null;
+// Coalesce contiguous active reading flushes (every 30s) into a single session row per
+// (bookId, dateKey) while keeping distinct rows across pauses, hides, idle caps, and book switches.
+let activeCoalescedSession: {
+    id: string;
+    bookId: BookId;
+    dateKey: string;
+    startedAt: number;
+    durationSec: number;
+} | null = null;
 
 async function ensureIdentity(): Promise<{ deviceId: string; deviceName: string }> {
     if (!cachedDeviceId) {
@@ -156,10 +174,19 @@ export async function flushPendingPreferences(): Promise<void> {
         clearTimeout(prefPersistTimer);
         prefPersistTimer = null;
     }
-    if (!pendingPrefsToPersist) return;
+    if (!pendingPrefsToPersist) return preferencesWrite ?? undefined;
     const prefs = pendingPrefsToPersist;
     pendingPrefsToPersist = null;
-    await savePreferences(prefs, true);
+    const write = (preferencesWrite ?? Promise.resolve()).catch(() => {}).then(() => savePreferences(prefs, true));
+    preferencesWrite = write;
+    try {
+        await write;
+    } catch (err) {
+        if (preferencesWrite === write) pendingPrefsToPersist ??= prefs;
+        throw err;
+    } finally {
+        if (preferencesWrite === write) preferencesWrite = null;
+    }
     notifyPendingChanged();
     notifySyncNeeded();
 }
@@ -202,13 +229,14 @@ export async function flushReadingSession(nowMs = Date.now(), minSeconds = 5): P
     if (durationSec < minSeconds) {
         if (endSlice) {
             trackerSliceStartMs = 0;
+            activeCoalescedSession = null;
         }
         return;
     }
 
     const endedAt = Math.min(nowMs, idleDeadline);
     trackerSliceStartMs = endSlice ? 0 : nowMs;
-    const { deviceId } = await ensureIdentity();
+    const deviceId = cachedDeviceId || (await ensureIdentity()).deviceId;
     const startedAt = Math.max(0, endedAt - durationSec * 1000);
     const sessions: ReadingSessionRecord[] = [];
     let start = startedAt;
@@ -219,18 +247,51 @@ export async function flushReadingSession(nowMs = Date.now(), minSeconds = 5): P
         // Round only at day boundaries, keeping the total number of whole seconds.
         const seconds = Math.round((end - startedAt) / 1000) - Math.round((start - startedAt) / 1000);
         if (seconds > 0) {
-            sessions.push({
-                id: `rs_${end}_${Math.random().toString(36).slice(2, 8)}`,
-                bookId,
-                dateKey: toLocalDateKey(start),
-                durationSec: seconds,
-                startedAt: start,
-                endedAt: end,
-                deviceId,
-                synced: false,
-            });
+            const dateKey = toLocalDateKey(start);
+            if (
+                activeCoalescedSession &&
+                activeCoalescedSession.bookId === bookId &&
+                activeCoalescedSession.dateKey === dateKey
+            ) {
+                activeCoalescedSession = {
+                    ...activeCoalescedSession,
+                    durationSec: activeCoalescedSession.durationSec + seconds,
+                };
+                sessions.push({
+                    id: activeCoalescedSession.id,
+                    bookId,
+                    dateKey,
+                    durationSec: activeCoalescedSession.durationSec,
+                    startedAt: activeCoalescedSession.startedAt,
+                    endedAt: end,
+                    deviceId,
+                    synced: false,
+                });
+            } else {
+                const newId = `rs_${end}_${Math.random().toString(36).slice(2, 8)}`;
+                activeCoalescedSession = {
+                    id: newId,
+                    bookId,
+                    dateKey,
+                    startedAt: start,
+                    durationSec: seconds,
+                };
+                sessions.push({
+                    id: newId,
+                    bookId,
+                    dateKey,
+                    durationSec: seconds,
+                    startedAt: start,
+                    endedAt: end,
+                    deviceId,
+                    synced: false,
+                });
+            }
         }
         start = end;
+    }
+    if (endSlice) {
+        activeCoalescedSession = null;
     }
     await addReadingSessions(sessions);
     await hydrateReadingStats();
@@ -296,31 +357,40 @@ export async function flushPendingProgress(): Promise<void> {
         clearTimeout(progressFlushTimer);
         progressFlushTimer = null;
     }
-    if (!pendingProgressRecord) return;
+    if (!pendingProgressRecord) return progressWrite ?? undefined;
     const record = pendingProgressRecord;
     pendingProgressRecord = null;
     libraryStore.setState(prev => ({
         progressMap: { ...prev.progressMap, [record.bookId]: record },
     }));
-    await putReadingProgress(record);
+    const write = (progressWrite ?? Promise.resolve()).catch(() => {}).then(() => putReadingProgress(record));
+    progressWrite = write;
+    try {
+        await write;
+    } finally {
+        if (progressWrite === write) progressWrite = null;
+    }
     notifyPendingChanged();
     notifySyncNeeded();
 }
 
 export async function hydrateReaderStore(): Promise<void> {
-    const [preferences, importedFonts, allAnnotations] = await Promise.all([
-        getPreferences(),
-        listImportedFonts(),
-        listAllAnnotations(),
-    ]);
+    const snap = await loadReaderBootstrapSnapshot();
+    if (snap.deviceId) {
+        cachedDeviceId = snap.deviceId;
+    }
+    if (snap.deviceName) {
+        cachedDeviceName = snap.deviceName;
+        deviceNameLoaded = true;
+    }
     await ensureIdentity();
     const activeBookId = readerStore.getState().activeBookId;
     readerStore.setState({
-        preferences,
-        importedFonts,
-        allAnnotations,
+        preferences: snap.preferences,
+        importedFonts: snap.importedFonts,
+        allAnnotations: snap.allAnnotations,
         activeBookAnnotations: activeBookId
-            ? allAnnotations.filter(a => a.bookId === activeBookId)
+            ? snap.allAnnotations.filter(a => a.bookId === activeBookId)
             : [],
     });
 }
@@ -332,7 +402,7 @@ export async function refreshReaderAnnotationsAndPrefs(): Promise<void> {
     ]);
     const activeBookId = readerStore.getState().activeBookId;
     readerStore.setState(prev => ({
-        preferences: pendingPrefsToPersist ? prev.preferences : preferences,
+        preferences: pendingPrefsToPersist || preferencesWrite ? prev.preferences : preferences,
         allAnnotations,
         activeBookAnnotations: activeBookId
             ? allAnnotations.filter(a => a.bookId === activeBookId)
@@ -398,19 +468,26 @@ export function buildInitialLocatorForPayload(payload: BookPayload): ReadingLoca
     };
 }
 
-export async function openBookInReader(bookId: BookId): Promise<boolean> {
-    const prevId = readerStore.getState().activeBookId;
-    if (prevId && prevId !== bookId) {
-        await flushPendingProgress();
-        await flushReadingSession(Date.now(), 1);
-        stopTracker();
-    }
+let openBookNonce = 0;
 
+export async function openBookInReader(bookId: BookId): Promise<boolean> {
+    const myOpenNonce = ++openBookNonce;
+    const previous = readerStore.getState().activeBookId;
+    const flush = Promise.all([
+        flushPendingProgress(),
+        previous ? flushReadingSession(Date.now(), 1) : undefined,
+    ]);
+    stopTracker();
+    activeCoalescedSession = null;
+    previewBookId = null;
     ++searchNonce;
+    activeSearchCancel?.();
+    activeSearchCancel = null;
     const unified = computeUnifiedBooks(libraryStore.getState()).find(b => b.id === bookId) ?? null;
     readerStore.setState({
         activeBookId: bookId,
         activeBook: unified,
+        activeBookAnnotations: [],
         payload: null,
         loadingBook: true,
         loadError: null,
@@ -429,6 +506,8 @@ export async function openBookInReader(bookId: BookId): Promise<boolean> {
     });
 
     try {
+        await flush;
+        if (myOpenNonce !== openBookNonce) return false;
         // Fast path for locally cached books: fetch payload + progress + meta + this book's annotations in parallel
         const [initialPayload, savedProgress, initialMeta, bookAnnotations] = await Promise.all([
             getBookPayload(bookId),
@@ -437,6 +516,7 @@ export async function openBookInReader(bookId: BookId): Promise<boolean> {
             listBookAnnotations(bookId),
         ]);
 
+        if (myOpenNonce !== openBookNonce) return false;
         let payload = initialPayload;
         let meta = initialMeta;
         if (!payload) {
@@ -460,13 +540,16 @@ export async function openBookInReader(bookId: BookId): Promise<boolean> {
         const initialLocator: ReadingLocator =
             savedLoc && !savedAtBlankOrigin ? savedLoc : computedInitial;
 
-        // Guard against user closing/switching while awaiting download
-        if (readerStore.getState().activeBookId !== bookId) return false;
+        // Guard against user closing/switching/re-opening while awaiting download
+        if (myOpenNonce !== openBookNonce || readerStore.getState().activeBookId !== bookId) {
+            return false;
+        }
 
         // Promote unread -> reading and update in-memory shelf order synchronously (0ms),
         // then persist to IndexedDB in the background without blocking reader render!
         if (meta) {
             const now = Date.now();
+            const promotedFromUnread = meta.readingStatus === 'unread';
             const markOpened = (current: BookMeta): BookMeta => {
                 const promote = current.readingStatus === 'unread';
                 return {
@@ -489,7 +572,14 @@ export async function openBookInReader(bookId: BookId): Promise<boolean> {
                 );
                 return { localMetas: updatedMetas };
             });
-            void patchExistingBook(bookId, markOpened).catch(() => {});
+            void patchExistingBook(bookId, markOpened)
+                .then(updated => {
+                    if (promotedFromUnread || updated?.stateDirty) {
+                        notifyPendingChanged();
+                        notifySyncNeeded();
+                    }
+                })
+                .catch(() => {});
         }
 
         readerStore.setState({
@@ -505,7 +595,9 @@ export async function openBookInReader(bookId: BookId): Promise<boolean> {
         startTracker();
         return true;
     } catch (err) {
-        if (readerStore.getState().activeBookId !== bookId) return false;
+        if (myOpenNonce !== openBookNonce || readerStore.getState().activeBookId !== bookId) {
+            return false;
+        }
         const message = err instanceof Error ? err.message : 'Failed to open book';
         readerStore.setState({
             loadingBook: false,
@@ -517,11 +609,15 @@ export async function openBookInReader(bookId: BookId): Promise<boolean> {
 }
 
 export async function closeReader(): Promise<void> {
-    await flushPendingPreferences();
-    await flushPendingProgress();
-    await flushReadingSession(Date.now(), 1);
+    const closing = ++openBookNonce;
+    // Capture the old book synchronously. Late I/O must never close its successor.
+    const flush = Promise.all([flushPendingPreferences(), flushPendingProgress(), flushReadingSession(Date.now(), 1)]);
+    previewBookId = null;
     stopTracker();
+    activeCoalescedSession = null;
     ++searchNonce;
+    activeSearchCancel?.();
+    activeSearchCancel = null;
     if (searchWorker) {
         searchWorker.terminate();
         searchWorker = null;
@@ -547,41 +643,68 @@ export async function closeReader(): Promise<void> {
         searchHits: [],
         isSearching: false,
     });
-    await refreshProgressMapFromStorage();
+    await flush;
+    if (closing === openBookNonce) await refreshProgressMapFromStorage();
     notifySyncNeeded();
+}
+
+export function resumeReaderProgress(): void {
+    previewBookId = null;
 }
 
 export function navigateReaderTo(
     locator: ReadingLocator,
-    options: { recordHistory?: boolean; immediate?: boolean } = {},
+    options: {
+        recordHistory?: boolean;
+        immediate?: boolean;
+        explicitBlock?: boolean;
+        preserveProgress?: boolean;
+    } = {},
 ): void {
     const state = readerStore.getState();
     if (!state.activeBookId || !state.payload || state.loadError) return;
 
+    previewBookId = options.preserveProgress ? state.activeBookId : null;
     let nextHistory = state.locationHistory;
     if (options.recordHistory !== false && state.currentLocator) {
         const chapterChanged = state.currentLocator.chapterIndex !== locator.chapterIndex;
         const pctChanged = Math.abs(state.currentLocator.percentage - locator.percentage) >= 0.008;
-        if (chapterChanged || pctChanged) {
+        const blockChanged =
+            state.currentLocator.chapterIndex === locator.chapterIndex &&
+            Math.abs(state.currentLocator.blockIndex - locator.blockIndex) >= 2;
+        if (chapterChanged || pctChanged || blockChanged) {
             nextHistory = [...state.locationHistory.slice(-19), state.currentLocator];
         }
     }
 
+    const explicitBlock =
+        options.explicitBlock ??
+        ((locator.charLength !== undefined && locator.charLength > 0) ||
+            locator.charOffset > 0);
+
     readerStore.setState({
         locationHistory: nextHistory,
-        navigationCommand: { nonce: ++navNonce, locator },
+        ...(options.preserveProgress ? { currentLocator: locator } : {}),
+        navigationCommand: { nonce: ++navNonce, locator, explicitBlock },
     });
 
-    void updateReaderProgress(locator, options.immediate ?? true);
+    if (!options.preserveProgress) {
+        void updateReaderProgress(locator, options.immediate ?? true);
+    }
 }
 
 export function jumpBackInReader(): boolean {
     const state = readerStore.getState();
     if (state.locationHistory.length === 0) return false;
     const prev = state.locationHistory[state.locationHistory.length - 1];
+    resumeReaderProgress();
     readerStore.setState({
         locationHistory: state.locationHistory.slice(0, -1),
-        navigationCommand: { nonce: ++navNonce, locator: prev },
+        navigationCommand: {
+            nonce: ++navNonce,
+            locator: prev,
+            explicitBlock: prev.blockOffsetRatio !== undefined || prev.charLength ? true : undefined,
+        },
     });
     void updateReaderProgress(prev, true);
     return true;
@@ -594,12 +717,19 @@ export async function updateReaderProgress(
     const state = readerStore.getState();
     const bookId = state.activeBookId;
     if (!bookId) return;
+    if (previewBookId === bookId) {
+        // Renderer layout and programmatic scroll events are not reading activity.
+        readerStore.setState({ currentLocator: locator });
+        return;
+    }
 
     markReadingActivity();
+    const currentOpen = openBookNonce;
     const { deviceId, deviceName } =
         cachedDeviceId && deviceNameLoaded
             ? { deviceId: cachedDeviceId, deviceName: cachedDeviceName }
             : await ensureIdentity();
+    if (currentOpen !== openBookNonce || previewBookId === bookId) return;
     const now = Date.now();
     const record: ReadingProgressRecord = {
         bookId,
@@ -666,7 +796,19 @@ export function dismissRemoteProgressOffer(): void {
     readerStore.setState({ remoteProgressOffer: null });
 }
 
-export async function addBookmarkAtCurrent(note = ''): Promise<AnnotationRecord | null> {
+async function refreshAnnotations(changed = true): Promise<void> {
+    const allAnnotations = await listAllAnnotations();
+    readerStore.setState(({ activeBookId }) => ({
+        allAnnotations,
+        activeBookAnnotations: allAnnotations.filter(a => a.bookId === activeBookId),
+    }));
+    if (changed) {
+        notifyPendingChanged();
+        notifySyncNeeded();
+    }
+}
+
+function bookmarkAtCurrent(note = ''): AnnotationRecord | null {
     const state = readerStore.getState();
     if (!state.activeBookId || !state.currentLocator) return null;
     markReadingActivity();
@@ -684,14 +826,14 @@ export async function addBookmarkAtCurrent(note = ''): Promise<AnnotationRecord 
         deletedAt: null,
         dirty: true,
     };
+    return record;
+}
+
+export async function addBookmarkAtCurrent(note = ''): Promise<AnnotationRecord | null> {
+    const record = bookmarkAtCurrent(note);
+    if (!record) return null;
     await putAnnotation(record);
-    const allAnnotations = await listAllAnnotations();
-    readerStore.setState({
-        allAnnotations,
-        activeBookAnnotations: allAnnotations.filter(a => a.bookId === state.activeBookId),
-    });
-    notifyPendingChanged();
-    notifySyncNeeded();
+    await refreshAnnotations();
     return record;
 }
 
@@ -720,13 +862,7 @@ export async function createHighlightAnnotation(input: {
         dirty: true,
     };
     await putAnnotation(record);
-    const allAnnotations = await listAllAnnotations();
-    readerStore.setState({
-        allAnnotations,
-        activeBookAnnotations: allAnnotations.filter(a => a.bookId === bookId),
-    });
-    notifyPendingChanged();
-    notifySyncNeeded();
+    await refreshAnnotations();
     return record;
 }
 
@@ -734,41 +870,46 @@ export async function updateAnnotationEntry(
     id: string,
     patch: { color?: HighlightColor | null; note?: string },
 ): Promise<void> {
-    const state = readerStore.getState();
-    const existing = state.allAnnotations.find(a => a.id === id);
-    if (!existing) return;
-    const now = Date.now();
-    const updated: AnnotationRecord = {
-        ...existing,
-        color: patch.color !== undefined ? patch.color : existing.color,
-        note: patch.note !== undefined ? patch.note.trim() : existing.note,
-        updatedAt: now,
-        dirty: true,
-    };
-    await putAnnotation(updated);
-    const allAnnotations = await listAllAnnotations();
-    readerStore.setState({
-        allAnnotations,
-        activeBookAnnotations: state.activeBookId
-            ? allAnnotations.filter(a => a.bookId === state.activeBookId)
-            : [],
-    });
-    notifyPendingChanged();
-    notifySyncNeeded();
+    const updated = await editAnnotation(id, patch);
+    await refreshAnnotations(Boolean(updated));
 }
 
-export async function removeAnnotationEntry(id: string): Promise<void> {
-    await softDeleteAnnotation(id);
-    const allAnnotations = await listAllAnnotations();
-    const activeBookId = readerStore.getState().activeBookId;
-    readerStore.setState({
-        allAnnotations,
-        activeBookAnnotations: activeBookId
-            ? allAnnotations.filter(a => a.bookId === activeBookId)
-            : [],
+export async function toggleBookmarkAtCurrent(): Promise<{
+    action: 'added' | 'removed';
+    annotation: AnnotationRecord;
+} | null> {
+    const record = bookmarkAtCurrent();
+    if (!record) return null;
+    const annotation = await toggleStoredBookmark(record);
+    await refreshAnnotations();
+    return { action: annotation.deletedAt === null ? 'added' : 'removed', annotation };
+}
+
+export async function restoreAnnotationEntry(record: AnnotationRecord): Promise<void> {
+    const restored = await restoreDeletedAnnotation(record);
+    await refreshAnnotations(Boolean(restored));
+}
+
+export async function resetReaderPreferencesToDefaults(): Promise<void> {
+    const cur = readerStore.getState().preferences;
+    await updateReaderPreferences({
+        ...DEFAULT_READER_PREFERENCES,
+        locale: cur.locale,
+        shelfColumns: cur.shelfColumns,
+        toolbarConfig: cur.toolbarConfig,
+        backgroundImage: {
+            ...DEFAULT_READER_PREFERENCES.backgroundImage,
+            enabled: false,
+            dataUrl: '',
+            assetId: undefined,
+        },
     });
-    notifyPendingChanged();
-    notifySyncNeeded();
+}
+
+export async function removeAnnotationEntry(id: string): Promise<AnnotationRecord | undefined> {
+    const deleted = await softDeleteAnnotation(id);
+    await refreshAnnotations(Boolean(deleted));
+    return deleted;
 }
 
 export async function updateReaderPreferences(
@@ -807,9 +948,14 @@ export async function updateReaderPreferences(
         statusBar: patch.statusBar
             ? { ...current.statusBar, ...patch.statusBar }
             : current.statusBar,
-        backgroundImage: patch.backgroundImage
-            ? { ...current.backgroundImage, ...patch.backgroundImage }
-            : current.backgroundImage,
+        backgroundImage: (() => {
+            if (!patch.backgroundImage) return current.backgroundImage;
+            const mergedBg = { ...current.backgroundImage, ...patch.backgroundImage };
+            if (patch.backgroundImage.dataUrl === '' && !patch.backgroundImage.assetId) {
+                delete mergedBg.assetId;
+            }
+            return mergedBg;
+        })(),
         toolbarConfig: patch.toolbarConfig
             ? normalizeToolbarConfig(patch.toolbarConfig)
             : current.toolbarConfig,
@@ -826,14 +972,8 @@ export async function updateReaderPreferences(
         return;
     }
 
-    if (prefPersistTimer) {
-        clearTimeout(prefPersistTimer);
-        prefPersistTimer = null;
-    }
-    pendingPrefsToPersist = null;
-    await savePreferences(next, true);
-    notifyPendingChanged();
-    notifySyncNeeded();
+    pendingPrefsToPersist = next;
+    await flushPendingPreferences();
 }
 
 export async function importCustomFontFile(file: File): Promise<ImportedFont> {
@@ -931,6 +1071,10 @@ export function setPdfPageTexts(texts: string[]): void {
 
 export async function runReaderSearch(query: string): Promise<SearchHit[]> {
     const nonce = ++searchNonce;
+    // Cancel any superseded in-flight worker listener immediately so promises and closures never leak.
+    activeSearchCancel?.();
+    activeSearchCancel = null;
+
     const state = readerStore.getState();
     readerStore.setState({ searchQuery: query });
     if (!query.trim() || !state.payload) {
@@ -946,71 +1090,144 @@ export async function runReaderSearch(query: string): Promise<SearchHit[]> {
             : 0;
     const signature = `${bookKey}:${pdfExtractedCount}`;
 
-    let hits: SearchHit[];
-    const needsCrossScript =
-        state.payload.format !== 'pdf' &&
-        hasCjkCharacters(query);
+    const needsCrossScript = state.payload.format !== 'pdf' && hasCjkCharacters(query);
+    const textScript = state.preferences.textScript ?? 'zh-Hans';
 
-    if (needsCrossScript) {
-        const [toHans, displayConv] = await Promise.all([
-            ensureScriptConverter('zh-Hans'),
-            ensureScriptConverter(state.preferences.textScript ?? 'zh-Hans'),
-        ]);
-        const chapters = buildSearchableChapters(state.payload, state.pdfPageTexts);
-        hits = searchBookChapters(chapters, query, 400, {
-            normalize: toHans,
-            formatDisplay: displayConv,
-        });
-    } else if (typeof window !== 'undefined' && typeof Worker !== 'undefined') {
-        if (!searchWorker) {
-            searchWorker = new Worker(new URL('../workers/search.worker.ts', import.meta.url), {
-                type: 'module',
+    const runMainThreadSearch = async (prebuilt?: SearchableChapter[]): Promise<SearchHit[]> => {
+        const fallbackChapters = prebuilt ?? buildSearchableChapters(state.payload!, state.pdfPageTexts);
+        if (needsCrossScript) {
+            const [toHans, displayConv] = await Promise.all([
+                ensureScriptConverter('zh-Hans').catch(() => undefined),
+                ensureScriptConverter(textScript).catch(() => undefined),
+            ]);
+            return searchBookChapters(fallbackChapters, query, 400, {
+                normalize: toHans,
+                formatDisplay: displayConv,
             });
-            indexedWorkerSignature = '';
         }
-        const needIndex = indexedWorkerSignature !== signature;
-        const chapters = needIndex
-            ? buildSearchableChapters(state.payload, state.pdfPageTexts)
-            : undefined;
-        if (needIndex && chapters) {
-            searchWorker.postMessage({ type: 'index', bookKey, chapters });
-            indexedWorkerSignature = signature;
-        }
-        hits = await new Promise<SearchHit[]>(resolve => {
-            const onMsg = (ev: MessageEvent<{ id?: number; hits?: SearchHit[] } | SearchHit[]>) => {
-                const payload = ev.data;
-                if (Array.isArray(payload)) {
-                    searchWorker?.removeEventListener('message', onMsg);
-                    searchWorker?.removeEventListener('error', onErr);
-                    resolve(payload);
-                    return;
-                }
-                if (payload?.id !== nonce) return;
-                searchWorker?.removeEventListener('message', onMsg);
-                searchWorker?.removeEventListener('error', onErr);
-                resolve(payload.hits ?? []);
-            };
-            const onErr = () => {
-                searchWorker?.removeEventListener('message', onMsg);
-                searchWorker?.removeEventListener('error', onErr);
-                searchWorker?.terminate();
-                searchWorker = null;
-                indexedWorkerSignature = '';
-                const fallbackChapters =
-                    chapters ?? buildSearchableChapters(state.payload!, state.pdfPageTexts);
-                resolve(searchBookChapters(fallbackChapters, query));
-            };
-            searchWorker!.addEventListener('message', onMsg);
-            searchWorker!.addEventListener('error', onErr);
-            searchWorker!.postMessage({ type: 'search', id: nonce, bookKey, query });
-        });
-    } else {
-        const chapters = buildSearchableChapters(state.payload, state.pdfPageTexts);
-        hits = searchBookChapters(chapters, query);
-    }
+        return searchBookChapters(fallbackChapters, query);
+    };
 
-    if (nonce === searchNonce && readerStore.getState().activeBookId === bookKey) {
-        readerStore.setState({ searchHits: hits, isSearching: false });
+    let hits: SearchHit[] = [];
+    try {
+        if (typeof window !== 'undefined' && typeof Worker !== 'undefined') {
+            if (!searchWorker) {
+                try {
+                    searchWorker = new Worker(new URL('../workers/search.worker.ts', import.meta.url), {
+                        type: 'module',
+                    });
+                    indexedWorkerSignature = '';
+                } catch {
+                    searchWorker = null;
+                }
+            }
+            if (searchWorker) {
+                const workerRef = searchWorker;
+                const needIndex = indexedWorkerSignature !== signature;
+                const chapters = needIndex
+                    ? buildSearchableChapters(state.payload, state.pdfPageTexts)
+                    : undefined;
+                hits = await new Promise<SearchHit[]>(resolve => {
+                    let settled = false;
+                    const cleanup = () => {
+                        workerRef.removeEventListener('message', onMsg);
+                        workerRef.removeEventListener('error', onErr);
+                        workerRef.removeEventListener('messageerror', onErr);
+                        if (activeSearchCancel === cancel) {
+                            activeSearchCancel = null;
+                        }
+                    };
+                    const cancel = () => {
+                        if (settled) return;
+                        settled = true;
+                        cleanup();
+                        resolve([]);
+                    };
+                    const onMsg = (
+                        ev: MessageEvent<{ id?: number; hits?: SearchHit[]; cancelled?: boolean; failed?: boolean } | SearchHit[]>,
+                    ) => {
+                        if (settled) return;
+                        const payload = ev.data;
+                        if (Array.isArray(payload)) {
+                            settled = true;
+                            cleanup();
+                            resolve(payload);
+                            return;
+                        }
+                        if (payload?.id !== nonce) return;
+                        if (payload.failed) {
+                            void onErr();
+                            return;
+                        }
+                        settled = true;
+                        cleanup();
+                        resolve(payload.hits ?? []);
+                    };
+                    const onErr = async () => {
+                        if (settled) return;
+                        settled = true;
+                        cleanup();
+                        if (searchWorker === workerRef) {
+                            searchWorker.terminate();
+                            searchWorker = null;
+                            indexedWorkerSignature = '';
+                        }
+                        try {
+                            resolve(await runMainThreadSearch(chapters));
+                        } catch {
+                            resolve([]);
+                        }
+                    };
+                    activeSearchCancel = cancel;
+                    workerRef.addEventListener('message', onMsg);
+                    workerRef.addEventListener('error', onErr);
+                    workerRef.addEventListener('messageerror', onErr);
+                    try {
+                        if (chapters) {
+                            workerRef.postMessage({ type: 'index', bookKey, chapters });
+                            indexedWorkerSignature = signature;
+                        }
+                        workerRef.postMessage({ type: 'search', id: nonce, bookKey, query, crossScript: needsCrossScript });
+                    } catch {
+                        void onErr();
+                    }
+                });
+                if (
+                    needsCrossScript &&
+                    hits.length > 0 &&
+                    textScript !== 'original' &&
+                    nonce === searchNonce
+                ) {
+                    const displayConv = await ensureScriptConverter(textScript).catch(() => (text: string) => text);
+                    hits = hits.map(h => {
+                        const excerpt = displayConv(h.excerpt);
+                        return {
+                            ...h,
+                            chapterTitle: displayConv(h.chapterTitle),
+                            excerpt,
+                            locator: {
+                                ...h.locator,
+                                snippet: excerpt.slice(0, 180),
+                            },
+                        };
+                    });
+                }
+            } else {
+                hits = await runMainThreadSearch();
+            }
+        } else {
+            hits = await runMainThreadSearch();
+        }
+    } catch {
+        hits = [];
+    } finally {
+        if (state.payload.format === 'pdf') {
+            const pages = Math.max(state.pdfNumPages, state.pdfPageTexts.length, 1);
+            for (const hit of hits) hit.locator.percentage = (hit.locator.chapterIndex + 1) / pages;
+        }
+        if (nonce === searchNonce && readerStore.getState().activeBookId === bookKey) {
+            readerStore.setState({ searchHits: hits, isSearching: false });
+        }
     }
     return hits;
 }

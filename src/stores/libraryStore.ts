@@ -6,6 +6,7 @@ import type {
     BookVisibility,
     CatalogBook,
     CollectionRecord,
+    HighlightColor,
     ReadingProgressRecord,
     ReadingStatus,
     RemoteLibraryInfo,
@@ -15,6 +16,7 @@ import type {
     WorkspaceTab,
 } from '../types/index.ts';
 import { bookStateTime, type StoredBookState } from '../storage/bookState.ts';
+import type { OblpV1Provider } from '../providers/oblp/oblpProvider.ts';
 import { providerRegistry } from '../providers/registry.ts';
 import { ProtocolApiError, type ExistingHashMatch } from '../providers/types.ts';
 import {
@@ -22,15 +24,15 @@ import {
     evictLocalBookContent,
     getBookMeta,
     getOriginalBookBytes,
-    getSyncedBookStates,
-    listBookMetas,
     listCollections,
     listReadingProgress,
+    loadLocalLibrarySnapshot,
     putCollection,
     setCatalogVersion,
     softDeleteCollection,
     updateLocalBookState,
 } from '../storage/repositories.ts';
+import { invalidateLocalCoverUrlCache } from '../components/ui/coverUrlCache.ts';
 import {
     downloadRemoteBook,
     importBookFromUrl,
@@ -60,6 +62,22 @@ export interface LibraryFilters {
     viewMode: 'grid' | 'list';
 }
 
+export interface CatalogFilters {
+    query: string;
+    format: BookFormat | 'all';
+    visibility: 'all' | 'public' | 'private';
+    tag: string;
+    sort: 'recent' | 'title' | 'added' | 'size';
+    viewMode: 'grid' | 'list';
+}
+
+export interface NotesFilters {
+    query: string;
+    bookFilter: string;
+    kindFilter: 'all' | 'bookmark' | 'highlight';
+    colorFilter: HighlightColor | 'all';
+}
+
 export interface LibraryState {
     initialized: boolean;
     loading: boolean;
@@ -74,6 +92,8 @@ export interface LibraryState {
     uploadQueue: UploadTask[];
     downloadingIds: Record<BookId, number>;
     filters: LibraryFilters;
+    catalogFilters: CatalogFilters;
+    notesFilters: NotesFilters;
 }
 
 const DEFAULT_FILTERS: LibraryFilters = {
@@ -84,6 +104,22 @@ const DEFAULT_FILTERS: LibraryFilters = {
     sourceId: 'all',
     sort: 'recent',
     viewMode: 'grid',
+};
+
+const DEFAULT_CATALOG_FILTERS: CatalogFilters = {
+    query: '',
+    format: 'all',
+    visibility: 'all',
+    tag: 'all',
+    sort: 'recent',
+    viewMode: 'grid',
+};
+
+const DEFAULT_NOTES_FILTERS: NotesFilters = {
+    query: '',
+    bookFilter: 'all',
+    kindFilter: 'all',
+    colorFilter: 'all',
 };
 
 export const libraryStore = createStore<LibraryState>({
@@ -100,15 +136,19 @@ export const libraryStore = createStore<LibraryState>({
     uploadQueue: [],
     downloadingIds: {},
     filters: DEFAULT_FILTERS,
+    catalogFilters: DEFAULT_CATALOG_FILTERS,
+    notesFilters: DEFAULT_NOTES_FILTERS,
 });
 
 onBackgroundPdfCoverReady((bookId, coverBlob, pageCount) => {
+    invalidateLocalCoverUrlCache(bookId);
     libraryStore.setState(prev => {
         const idx = prev.localMetas.findIndex(m => m.id === bookId);
         if (idx < 0) return prev;
         const nextMetas = [...prev.localMetas];
         nextMetas[idx] = {
             ...nextMetas[idx],
+            hasLocalCover: true,
             coverBlob: nextMetas[idx].coverBlob ?? coverBlob,
             pageCount: nextMetas[idx].pageCount ?? pageCount,
         };
@@ -116,14 +156,29 @@ onBackgroundPdfCoverReady((bookId, coverBlob, pageCount) => {
     });
 });
 
+function remoteReference(slice: RemoteCatalogSlice, book: CatalogBook): RemoteSourceRef {
+    return {
+        sourceId: slice.sourceId,
+        sourceName: slice.sourceName,
+        remoteId: book.id,
+        visibility: book.visibility,
+        ownerId: book.owner_id,
+        libraryIds: book.library_ids,
+        canEdit: book.can_edit,
+        canDelete: book.can_delete,
+        hasRemoteCover: book.has_cover,
+        updatedAt: book.updated_at,
+    };
+}
+
+function compareRemoteRefs(a: RemoteSourceRef, b: RemoteSourceRef): number {
+    if (a.canEdit !== b.canEdit) return a.canEdit ? -1 : 1;
+    if (a.visibility !== b.visibility) return a.visibility === 'private' ? -1 : 1;
+    return b.updatedAt - a.updatedAt;
+}
+
 function pickPrimaryRemoteRef(refs: RemoteSourceRef[]): RemoteSourceRef | undefined {
-    if (refs.length === 0) return undefined;
-    const sorted = [...refs].sort((a, b) => {
-        if (a.canEdit !== b.canEdit) return a.canEdit ? -1 : 1;
-        if (a.visibility !== b.visibility) return a.visibility === 'private' ? -1 : 1;
-        return b.updatedAt - a.updatedAt;
-    });
-    return sorted[0];
+    return [...refs].sort(compareRemoteRefs)[0];
 }
 
 export function computeUnifiedBooks(
@@ -141,18 +196,7 @@ export function computeUnifiedBooks(
             list.push({
                 slice,
                 book,
-                ref: {
-                    sourceId: slice.sourceId,
-                    sourceName: slice.sourceName,
-                    remoteId: book.id,
-                    visibility: book.visibility,
-                    ownerId: book.owner_id,
-                    libraryIds: book.library_ids,
-                    canEdit: book.can_edit,
-                    canDelete: book.can_delete,
-                    hasRemoteCover: book.has_cover,
-                    updatedAt: book.updated_at,
-                },
+                ref: remoteReference(slice, book),
             });
             remoteByKey.set(book.book_key, list);
         }
@@ -243,6 +287,7 @@ export function computeUnifiedBooks(
             remoteRefs,
             primaryRemoteRef,
             hasRemoteCover: remoteRefs.some(r => r.hasRemoteCover),
+            hasLocalCover: Boolean(local?.hasLocalCover || local?.coverBlob),
             localCoverBlob: local?.coverBlob,
             readingStatus,
             collectionIds,
@@ -347,12 +392,8 @@ export function selectFilteredBooks(
 }
 
 export async function hydrateLocalLibrary(): Promise<void> {
-    const [localMetas, progressList, collections, syncedBookStates] = await Promise.all([
-        listBookMetas(),
-        listReadingProgress(),
-        listCollections(),
-        getSyncedBookStates(),
-    ]);
+    const { localMetas, progressList, collections, syncedBookStates } =
+        await loadLocalLibrarySnapshot();
     const progressMap: Record<BookId, ReadingProgressRecord> = {};
     for (const p of progressList) {
         progressMap[p.bookId] = p;
@@ -380,7 +421,10 @@ export async function refreshCollectionsFromStorage(): Promise<void> {
     libraryStore.setState({ collections });
 }
 
+const catalogRequests = new Map<string, symbol>();
+
 export function removeRemoteCatalog(sourceId: string): void {
+    catalogRequests.delete(sourceId);
     libraryStore.setState(prev => {
         const next = { ...prev.remoteCatalogs };
         delete next[sourceId];
@@ -403,29 +447,36 @@ export async function refreshSourceCatalog(sourceId: string): Promise<void> {
         return;
     }
 
-    const [res, libraries] = await Promise.all([
-        provider.listAllBooks(),
-        provider.listLibraries ? provider.listLibraries().catch(() => []) : Promise.resolve([]),
-    ]);
-    // Guard against source removal or revocation while the catalog request was in flight
-    if (providerRegistry.get(sourceId) !== provider || !provider.isAuthenticated()) {
-        return;
-    }
-    await setCatalogVersion(sourceId, res.catalog_version);
+    const revision = providerRegistry.revision;
+    const request = Symbol();
+    catalogRequests.set(sourceId, request);
+    const current = () => catalogRequests.get(sourceId) === request &&
+        providerRegistry.get(sourceId) === provider && provider.isAuthenticated();
+    try {
+        const [res, libraries] = await Promise.all([
+            provider.listAllBooks(),
+            provider.listLibraries ? provider.listLibraries().catch(() => []) : Promise.resolve([]),
+        ]);
+        if (!current()) return;
+        await setCatalogVersion(sourceId, res.catalog_version, revision);
+        if (!current()) return;
 
-    libraryStore.setState(prev => ({
-        remoteCatalogs: {
-            ...prev.remoteCatalogs,
-            [sourceId]: {
-                sourceId,
-                sourceName: provider.sourceName,
-                books: res.items,
-                libraries,
-                tags: res.tags,
-                catalogVersion: res.catalog_version,
+        libraryStore.setState(prev => ({
+            remoteCatalogs: {
+                ...prev.remoteCatalogs,
+                [sourceId]: {
+                    sourceId,
+                    sourceName: provider.sourceName,
+                    books: res.items,
+                    libraries,
+                    tags: res.tags,
+                    catalogVersion: res.catalog_version,
+                },
             },
-        },
-    }));
+        }));
+    } finally {
+        if (catalogRequests.get(sourceId) === request) catalogRequests.delete(sourceId);
+    }
 }
 
 export async function refreshAllRemoteCatalogs(): Promise<void> {
@@ -481,6 +532,18 @@ export function setLibraryFilters(patch: Partial<LibraryFilters>): void {
     }));
 }
 
+export function setCatalogFilters(patch: Partial<CatalogFilters>): void {
+    libraryStore.setState(prev => ({
+        catalogFilters: { ...prev.catalogFilters, ...patch },
+    }));
+}
+
+export function setNotesFilters(patch: Partial<NotesFilters>): void {
+    libraryStore.setState(prev => ({
+        notesFilters: { ...prev.notesFilters, ...patch },
+    }));
+}
+
 function updateUploadTask(id: string, patch: Partial<UploadTask>): void {
     libraryStore.setState(prev => ({
         uploadQueue: prev.uploadQueue.map(task => (task.id === id ? { ...task, ...patch } : task)),
@@ -524,6 +587,13 @@ export function isLibraryQuotaFull(lib: RemoteLibraryInfo): boolean {
     return booksFull || bytesFull;
 }
 
+function requireUploadTarget(id: string, expected: OblpV1Provider | null | undefined): OblpV1Provider {
+    if (!expected || providerRegistry.get(id) !== expected || !expected.isAuthenticated()) {
+        throw new Error('Upload target changed. Choose the book source again.');
+    }
+    return expected;
+}
+
 export async function uploadFileToSource(
     file: File,
     options: {
@@ -531,11 +601,13 @@ export async function uploadFileToSource(
         libraryId?: string | null;
         visibility?: BookVisibility;
         contentHash?: string;
+        expectedProvider?: OblpV1Provider | null;
     } = {},
 ): Promise<CatalogBook | null> {
     const state = libraryStore.getState();
     const provider = options.sourceId
-        ? providerRegistry.get(options.sourceId)
+        ? requireUploadTarget(options.sourceId, options.expectedProvider === undefined
+            ? providerRegistry.get(options.sourceId) : options.expectedProvider)
         : providerRegistry.getWritableProviders()[0];
     if (!provider || !provider.isAuthenticated()) {
         if (options.sourceId) {
@@ -583,6 +655,7 @@ export async function uploadFileToSource(
         const existingMap = await provider
             .checkExistingHashes([options.contentHash], targetLibraryId)
             .catch(() => ({}) as Record<string, ExistingHashMatch>);
+        requireUploadTarget(provider.sourceId, provider);
         if (existingMap[options.contentHash.toLowerCase()]) {
             await refreshSourceCatalog(provider.sourceId).catch(() => {});
             return null;
@@ -604,13 +677,29 @@ export async function uploadFileToSource(
     }));
 
     try {
+        requireUploadTarget(provider.sourceId, provider);
         const uploaded = await provider.uploadBook(file, file.name, {
             libraryId: targetLibraryId,
             visibility: targetLibraryId ? undefined : visibility,
             onProgress: pct => updateUploadTask(taskId, { progress: pct }),
         });
+        requireUploadTarget(provider.sourceId, provider);
         updateUploadTask(taskId, { progress: 100, status: 'done' });
-        await refreshSourceCatalog(provider.sourceId).catch(() => {});
+        if (/\.pdf$/i.test(file.name) && !uploaded.has_cover && provider.putBookCover) {
+            // Never forward an unrelated source's cached or manually selected cover.
+            try {
+                const { generatePdfCoverBlob } = await import('../services/pdfCover.ts');
+                const generated = await generatePdfCoverBlob(new Uint8Array(await file.arrayBuffer()));
+                if (generated && providerRegistry.get(provider.sourceId) === provider && provider.isAuthenticated()) {
+                    await provider.putBookCover(uploaded.id, generated.blob, true);
+                }
+            } catch {
+                // The original book has been uploaded successfully. A cover is optional.
+            }
+        }
+        if (providerRegistry.get(provider.sourceId) === provider) {
+            await refreshSourceCatalog(provider.sourceId).catch(() => {});
+        }
         return uploaded;
     } catch (err) {
         if (err instanceof ProtocolApiError && err.status === 409) {
@@ -631,44 +720,62 @@ export function clearFinishedUploads(): void {
 }
 
 export interface ImportUploadOptions {
+    uploadProvider?: OblpV1Provider | null;
     uploadSourceId?: string | null;
     libraryId?: string | null;
     visibility?: BookVisibility;
     onUploadError?: (message: string) => void;
+    onProgress?: (done: number, total: number) => void;
+    onDuplicateCount?: (count: number) => void;
+}
+
+function captureUploadProvider(options: ImportUploadOptions): OblpV1Provider | null {
+    if (options.uploadProvider !== undefined) return options.uploadProvider;
+    return options.uploadSourceId ? providerRegistry.get(options.uploadSourceId) ?? null : null;
 }
 
 export async function importWebFiles(
     files: File[],
     options: ImportUploadOptions = {},
 ): Promise<BookMeta[]> {
+    const expectedProvider = captureUploadProvider(options);
     const imported: BookMeta[] = [];
+    const existingLocalIds = new Set(
+        libraryStore
+            .getState()
+            .localMetas.filter(m => m.hasLocalPayload)
+            .map(m => m.id),
+    );
+    let duplicateCount = 0;
     try {
-        for (const file of files) {
+        options.onProgress?.(0, files.length);
+        for (let i = 0; i < files.length; i++) {
+            const file = files[i];
             const meta = await importWebFile(file);
+            if (existingLocalIds.has(meta.id)) {
+                duplicateCount += 1;
+            } else {
+                existingLocalIds.add(meta.id);
+            }
             imported.push(meta);
+            options.onProgress?.(i + 1, files.length);
             if (options.uploadSourceId) {
                 try {
-                    const uploaded = await uploadFileToSource(file, {
+                    await uploadFileToSource(file, {
                         sourceId: options.uploadSourceId,
+                        expectedProvider,
                         libraryId: options.libraryId,
                         visibility: options.visibility,
                         contentHash: meta.contentHash,
                     });
-                    const provider = providerRegistry.get(options.uploadSourceId);
-                    if (
-                        uploaded &&
-                        provider &&
-                        meta.format === 'pdf' &&
-                        meta.coverBlob &&
-                        !uploaded.has_cover
-                    ) {
-                        await provider.putBookCover(uploaded.id, meta.coverBlob, true).catch(() => {});
-                    }
                 } catch (err) {
                     // Local import already succeeded; upload error recorded in uploadQueue.
                     options.onUploadError?.(err instanceof Error ? err.message : 'Upload failed');
                 }
             }
+        }
+        if (duplicateCount > 0) {
+            options.onDuplicateCount?.(duplicateCount);
         }
         return imported;
     } finally {
@@ -682,35 +789,45 @@ export async function importTauriPaths(
     paths: string[],
     options: ImportUploadOptions = {},
 ): Promise<BookMeta[]> {
+    const expectedProvider = captureUploadProvider(options);
     const imported: BookMeta[] = [];
     const wantUpload = Boolean(options.uploadSourceId);
+    const existingLocalIds = new Set(
+        libraryStore
+            .getState()
+            .localMetas.filter(m => m.hasLocalPayload)
+            .map(m => m.id),
+    );
+    let duplicateCount = 0;
     try {
-        for (const path of paths) {
+        options.onProgress?.(0, paths.length);
+        for (let i = 0; i < paths.length; i++) {
+            const path = paths[i];
             const { meta, file } = await importTauriPath(path, undefined, { buildFile: wantUpload });
+            if (existingLocalIds.has(meta.id)) {
+                duplicateCount += 1;
+            } else {
+                existingLocalIds.add(meta.id);
+            }
             imported.push(meta);
+            options.onProgress?.(i + 1, paths.length);
             if (wantUpload && file && options.uploadSourceId) {
                 try {
-                    const uploaded = await uploadFileToSource(file, {
+                    await uploadFileToSource(file, {
                         sourceId: options.uploadSourceId,
+                        expectedProvider,
                         libraryId: options.libraryId,
                         visibility: options.visibility,
                         contentHash: meta.contentHash,
                     });
-                    const provider = providerRegistry.get(options.uploadSourceId);
-                    if (
-                        uploaded &&
-                        provider &&
-                        meta.format === 'pdf' &&
-                        meta.coverBlob &&
-                        !uploaded.has_cover
-                    ) {
-                        await provider.putBookCover(uploaded.id, meta.coverBlob, true).catch(() => {});
-                    }
                 } catch (err) {
                     // Upload failure already surfaced in queue.
                     options.onUploadError?.(err instanceof Error ? err.message : 'Upload failed');
                 }
             }
+        }
+        if (duplicateCount > 0) {
+            options.onDuplicateCount?.(duplicateCount);
         }
         return imported;
     } finally {
@@ -724,11 +841,13 @@ export async function importUrlToLibrary(
     rawUrl: string,
     options: ImportUploadOptions = {},
 ): Promise<BookMeta> {
+    const expectedProvider = captureUploadProvider(options);
     const { meta, file } = await importBookFromUrl(rawUrl);
     if (options.uploadSourceId) {
         try {
             await uploadFileToSource(file, {
                 sourceId: options.uploadSourceId,
+                expectedProvider,
                 libraryId: options.libraryId,
                 visibility: options.visibility,
                 contentHash: meta.contentHash,
@@ -789,7 +908,7 @@ export async function ensureBookCachedLocally(
                 }));
             });
             await hydrateLocalLibrary();
-            if (meta.format === 'pdf' && !targetCatalogBook.has_cover && meta.coverBlob) {
+            if (meta.format === 'pdf' && !targetCatalogBook.has_cover && (meta.hasLocalCover || meta.coverBlob)) {
                 await refreshSourceCatalog(targetSourceId).catch(() => {});
             }
             return meta;
@@ -807,23 +926,36 @@ export async function ensureBookCachedLocally(
     return task;
 }
 
-function findPrimaryCatalogBook(
+export function findPrimaryCatalogBook(
     state: LibraryState,
     bookId: BookId,
 ): { sourceId: string; book: CatalogBook } | undefined {
-    const matches: Array<{ sourceId: string; book: CatalogBook }> = [];
-    for (const slice of Object.values(state.remoteCatalogs)) {
-        for (const b of slice.books) {
-            if (b.book_key === bookId) {
-                matches.push({ sourceId: slice.sourceId, book: b });
-            }
-        }
+    const matches = Object.values(state.remoteCatalogs).flatMap(slice =>
+        slice.books.filter(b => b.book_key === bookId)
+            .map(book => ({ sourceId: slice.sourceId, book, ref: remoteReference(slice, book) })),
+    );
+    return matches.sort((a, b) => compareRemoteRefs(a.ref, b.ref))[0];
+}
+
+export function bookEditTarget(ref?: RemoteSourceRef) {
+    return ref?.canEdit ? {
+        sourceId: ref.sourceId,
+        remoteId: ref.remoteId,
+        provider: providerRegistry.get(ref.sourceId),
+    } : null;
+}
+
+type BookEditTarget = ReturnType<typeof bookEditTarget>;
+
+function checkBookEditTarget(bookId: BookId, expected: BookEditTarget): void {
+    const current = findPrimaryCatalogBook(libraryStore.getState(), bookId);
+    if (expected
+        ? !current?.book.can_edit || current.sourceId !== expected.sourceId ||
+            current.book.id !== expected.remoteId || !expected.provider?.isAuthenticated() ||
+            providerRegistry.get(expected.sourceId) !== expected.provider
+        : current?.book.can_edit) {
+        throw new Error('The book source changed. Reopen the book details before saving.');
     }
-    matches.sort((a, b) => {
-        if (a.book.can_edit !== b.book.can_edit) return a.book.can_edit ? -1 : 1;
-        return b.book.updated_at - a.book.updated_at;
-    });
-    return matches[0];
 }
 
 export async function updateBookMetadataAndState(
@@ -836,10 +968,15 @@ export async function updateBookMetadataAndState(
         readingStatus?: ReadingStatus;
         collectionIds?: string[];
     },
+    expectedTarget?: BookEditTarget,
 ): Promise<void> {
     const state = libraryStore.getState();
-    const existingLocal = await getBookMeta(bookId);
     const primary = findPrimaryCatalogBook(state, bookId);
+    const target = expectedTarget === undefined && primary?.book.can_edit
+        ? { sourceId: primary.sourceId, remoteId: primary.book.id, provider: providerRegistry.get(primary.sourceId) }
+        : expectedTarget ?? null;
+    const existingLocal = await getBookMeta(bookId);
+    checkBookEditTarget(bookId, target);
     const syncedState = state.syncedBookStates[bookId];
 
     let wroteLocal = false;
@@ -868,23 +1005,16 @@ export async function updateBookMetadataAndState(
             wroteLocal = true;
         }
 
-        const hasMetadataPatch =
-            patch.title !== undefined ||
-            patch.author !== undefined ||
-            patch.description !== undefined ||
-            patch.tags !== undefined;
-
-        if (hasMetadataPatch && primary && primary.book.can_edit) {
-            const provider = providerRegistry.get(primary.sourceId);
-            if (provider?.isAuthenticated()) {
-                await provider.patchBook(primary.book.id, {
-                    title: patch.title,
-                    author: patch.author,
-                    description: patch.description,
-                    tags: patch.tags,
-                });
-                await refreshSourceCatalog(primary.sourceId).catch(() => {});
-            }
+        const metadata = {
+            ...(patch.title !== undefined ? { title: patch.title } : {}),
+            ...(patch.author !== undefined ? { author: patch.author } : {}),
+            ...(patch.description !== undefined ? { description: patch.description } : {}),
+            ...(patch.tags !== undefined ? { tags: patch.tags } : {}),
+        };
+        if (Object.keys(metadata).length && target?.provider) {
+            checkBookEditTarget(bookId, target);
+            await target.provider.patchBook(target.remoteId, metadata);
+            await refreshSourceCatalog(target.sourceId).catch(() => {});
         }
     } finally {
         if (wroteLocal) {
@@ -898,10 +1028,15 @@ export async function updateBookMetadataAndState(
 export async function updateBookCustomCover(
     bookId: BookId,
     coverBlob: Blob | undefined,
+    expectedTarget?: BookEditTarget,
 ): Promise<void> {
     const state = libraryStore.getState();
-    const existingLocal = await getBookMeta(bookId);
     const primary = findPrimaryCatalogBook(state, bookId);
+    const target = expectedTarget === undefined && primary?.book.can_edit
+        ? { sourceId: primary.sourceId, remoteId: primary.book.id, provider: providerRegistry.get(primary.sourceId) }
+        : expectedTarget ?? null;
+    const existingLocal = await getBookMeta(bookId);
+    checkBookEditTarget(bookId, target);
     const syncedState = state.syncedBookStates[bookId];
 
     if (existingLocal || primary) {
@@ -925,14 +1060,13 @@ export async function updateBookCustomCover(
               }
             : undefined;
         await updateLocalBookState(bookId, { coverBlob }, fallback);
+        invalidateLocalCoverUrlCache(bookId);
     }
 
-    if (coverBlob && primary && primary.book.can_edit) {
-        const provider = providerRegistry.get(primary.sourceId);
-        if (provider?.isAuthenticated() && provider.putBookCover) {
-            await provider.putBookCover(primary.book.id, coverBlob, false).catch(() => {});
-            await refreshSourceCatalog(primary.sourceId).catch(() => {});
-        }
+    if (coverBlob && target?.provider?.putBookCover) {
+        checkBookEditTarget(bookId, target);
+        await target.provider.putBookCover(target.remoteId, coverBlob, false);
+        await refreshSourceCatalog(target.sourceId).catch(() => {});
     }
 
     await hydrateLocalLibrary();
@@ -1056,7 +1190,20 @@ export async function evictLocalCacheForBook(bookId: BookId): Promise<void> {
 
 export async function removeBookLocalRecord(bookId: BookId): Promise<void> {
     await deleteLocalBookRecord(bookId);
+    invalidateLocalCoverUrlCache(bookId);
     await hydrateLocalLibrary();
+}
+
+export async function batchDeleteLocalBooks(bookIds: BookId[]): Promise<number> {
+    if (bookIds.length === 0) return 0;
+    let deleted = 0;
+    for (const bookId of bookIds) {
+        await deleteLocalBookRecord(bookId);
+        invalidateLocalCoverUrlCache(bookId);
+        deleted += 1;
+    }
+    await hydrateLocalLibrary();
+    return deleted;
 }
 
 export async function deleteBookFromRemote(
@@ -1094,6 +1241,7 @@ export async function deleteBookFromRemote(
         const localMeta = await getBookMeta(bookId);
         if (localMeta && !localMeta.hasLocalPayload) {
             await deleteLocalBookRecord(bookId);
+            invalidateLocalCoverUrlCache(bookId);
             await hydrateLocalLibrary();
         }
     }
@@ -1102,6 +1250,7 @@ export async function deleteBookFromRemote(
 export async function deleteBookEverywhere(bookId: BookId): Promise<void> {
     await deleteBookFromRemote(bookId);
     await deleteLocalBookRecord(bookId);
+    invalidateLocalCoverUrlCache(bookId);
     await hydrateLocalLibrary();
 }
 
@@ -1167,6 +1316,7 @@ export async function removeRemoteBookFromShelf(bookId: BookId): Promise<void> {
         );
     } else if (existing) {
         await deleteLocalBookRecord(bookId);
+        invalidateLocalCoverUrlCache(bookId);
     }
     await hydrateLocalLibrary();
 }
@@ -1196,6 +1346,7 @@ export async function pushLocalBookToSource(
         const existingMap = await provider
             .checkExistingHashes([meta.contentHash], targetLibraryId)
             .catch(() => ({}) as Record<string, ExistingHashMatch>);
+        requireUploadTarget(sourceId, provider);
         const found = existingMap[meta.contentHash.toLowerCase()];
         if (found) {
             await refreshSourceCatalog(sourceId).catch(() => {});
@@ -1214,12 +1365,10 @@ export async function pushLocalBookToSource(
     const file = new File([rawCopy], original.filename, { type: original.mime });
     const uploaded = await uploadFileToSource(file, {
         sourceId,
+        expectedProvider: provider,
         libraryId: targetLibraryId,
         visibility: opts.visibility ?? 'private',
     });
-    if (uploaded && meta.format === 'pdf' && meta.coverBlob && !uploaded.has_cover && provider.putBookCover) {
-        await provider.putBookCover(uploaded.id, meta.coverBlob, true).catch(() => {});
-    }
     if (!uploaded) {
         return { status: 'already_exists' };
     }

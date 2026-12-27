@@ -1,3 +1,4 @@
+import { isNearbyBookmark } from '../utils/bookmarks.ts';
 import { bookStateForWire, bookStateTime, type StoredBookState } from './bookState.ts';
 import { onDbReset, reqToPromise, runTx, STORES } from './db.ts';
 import {
@@ -7,6 +8,7 @@ import {
 } from '../utils/readerGestures.ts';
 import {
     DEFAULT_READER_TOOLBAR_CONFIG,
+    READER_THEME_ORDER,
     isValidHexColor,
     mapPresetToWorkspaceTheme,
     mapWorkspaceThemeToDefaultPreset,
@@ -148,6 +150,8 @@ export const DEFAULT_READER_PREFERENCES: ReaderPreferences = {
     updatedAt: 0,
 };
 
+const WALLPAPER_ASSET_ID = 'wallpaper:current';
+
 const SAFE_WALLPAPER_DATA_URL_RE =
     /^data:image\/(?:png|jpeg|jpg|gif|webp|avif);base64,[A-Za-z0-9+/=\s]+$/i;
 
@@ -168,19 +172,45 @@ function sanitizeWallpaperDataUrl(value: unknown): string {
     return SAFE_WALLPAPER_DATA_URL_RE.test(trimmed) ? trimmed : '';
 }
 
+function validPreferenceField([name, value]: [string, unknown]): boolean {
+    if (name === '__proto__' || name === 'constructor' || name === 'prototype') return false;
+    if (!Object.hasOwn(DEFAULT_READER_PREFERENCES, name)) return true;
+    const expected = DEFAULT_READER_PREFERENCES[name as keyof ReaderPreferences];
+    if (typeof value !== typeof expected || value === null || Array.isArray(value)) return false;
+    if (typeof value === 'number' && !Number.isFinite(value)) return false;
+    return true;
+}
+
+export function validPreferenceSnapshot(value: unknown): value is Partial<ReaderPreferences> {
+    return value !== null && typeof value === 'object' && !Array.isArray(value) &&
+        Object.entries(value).every(validPreferenceField);
+}
+
+export function hasPreferenceValues(value: unknown): value is Partial<ReaderPreferences> {
+    return validPreferenceSnapshot(value) && Object.keys(value).some(name =>
+        name !== 'updatedAt' && Object.hasOwn(DEFAULT_READER_PREFERENCES, name),
+    );
+}
+
 export function mergeReaderPreferences(
     saved?: Partial<ReaderPreferences> | null,
 ): ReaderPreferences {
+    // Older clients may already have persisted malformed values. Retain each usable setting.
+    if (saved && !validPreferenceSnapshot(saved)) {
+        saved = Object.fromEntries(Object.entries(saved).filter(validPreferenceField));
+    }
     const legacyMarginH = clampFiniteNumber(
         saved?.marginHorizontal,
         0,
         240,
         DEFAULT_READER_PREFERENCES.marginHorizontal,
     );
-    const readerTheme =
-        saved?.readerTheme ??
-        (saved?.theme ? mapWorkspaceThemeToDefaultPreset(saved.theme) : DEFAULT_READER_PREFERENCES.readerTheme);
-    const theme = saved?.theme ?? mapPresetToWorkspaceTheme(readerTheme);
+    const workspaceTheme = saved?.theme && ['light', 'dark', 'sepia'].includes(saved.theme)
+        ? saved.theme : undefined;
+    const readerTheme = saved?.readerTheme && READER_THEME_ORDER.includes(saved.readerTheme)
+        ? saved.readerTheme
+        : mapWorkspaceThemeToDefaultPreset(workspaceTheme ?? DEFAULT_READER_PREFERENCES.theme);
+    const theme = workspaceTheme ?? mapPresetToWorkspaceTheme(readerTheme);
     const customBgColor = isValidHexColor(saved?.customBgColor) ? saved!.customBgColor! : '';
     const customTextColor = isValidHexColor(saved?.customTextColor) ? saved!.customTextColor! : '';
     const inferredCustom =
@@ -238,11 +268,14 @@ export function mergeReaderPreferences(
             ? rawCols
             : DEFAULT_READER_PREFERENCES.shelfColumns;
     const safeWallpaperUrl = sanitizeWallpaperDataUrl(saved?.backgroundImage?.dataUrl);
+    const safeWallpaperAssetId =
+        saved?.backgroundImage?.assetId === WALLPAPER_ASSET_ID ? WALLPAPER_ASSET_ID : undefined;
     return {
         ...DEFAULT_READER_PREFERENCES,
         ...(saved ?? {}),
         theme,
         readerTheme,
+        locale: saved?.locale === 'en' ? 'en' : DEFAULT_READER_PREFERENCES.locale,
         useCustomColors: inferredCustom,
         customBgColor,
         customTextColor,
@@ -332,8 +365,11 @@ export function mergeReaderPreferences(
             bottomBar,
         },
         backgroundImage: {
-            enabled: Boolean(saved?.backgroundImage?.enabled && safeWallpaperUrl),
+            enabled: Boolean(
+                saved?.backgroundImage?.enabled && (safeWallpaperUrl || safeWallpaperAssetId),
+            ),
             dataUrl: safeWallpaperUrl,
+            ...(safeWallpaperAssetId ? { assetId: safeWallpaperAssetId } : {}),
             blurPx: clampFiniteNumber(
                 saved?.backgroundImage?.blurPx,
                 0,
@@ -435,11 +471,205 @@ export function clearHotPayloadCache(): void {
     hotPayloadCacheTotalBytes = 0;
 }
 
+export interface BookCoverRecord {
+    bookId: BookId;
+    blob: Blob;
+    updatedAt: number;
+}
+
+export interface BinaryAssetRecord {
+    id: string;
+    mime: string;
+    blob: Blob;
+    updatedAt: number;
+}
+
+const fontBlobUrlCache = new Map<string, string>();
+
+onDbReset(() => {
+    for (const url of fontBlobUrlCache.values()) {
+        if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+            URL.revokeObjectURL(url);
+        }
+    }
+    fontBlobUrlCache.clear();
+});
+
+export function withDirtyFlag<T extends { dirty: boolean }>(record: T): T & { dirtyFlag?: 1 } {
+    const out = { ...record } as T & { dirtyFlag?: 1 };
+    if (record.dirty) {
+        out.dirtyFlag = 1;
+    } else {
+        delete out.dirtyFlag;
+    }
+    return out;
+}
+
+export function withStateDirtyFlag<T extends { stateDirty: boolean }>(
+    record: T,
+): T & { stateDirtyFlag?: 1 } {
+    const out = { ...record } as T & { stateDirtyFlag?: 1 };
+    if (record.stateDirty) {
+        out.stateDirtyFlag = 1;
+    } else {
+        delete out.stateDirtyFlag;
+    }
+    return out;
+}
+
+export function withUnsyncedFlag<T extends { synced: boolean }>(
+    record: T,
+): T & { unsyncedFlag?: 1 } {
+    const out = { ...record } as T & { unsyncedFlag?: 1 };
+    if (!record.synced) {
+        out.unsyncedFlag = 1;
+    } else {
+        delete out.unsyncedFlag;
+    }
+    return out;
+}
+
+function stripCoverForMetaStore(meta: BookMeta): {
+    lightMeta: BookMeta & { stateDirtyFlag?: 1 };
+    coverBlob: Blob | undefined;
+    explicitClearCover: boolean;
+} {
+    const explicitClearCover =
+        Object.prototype.hasOwnProperty.call(meta, 'coverBlob') && meta.coverBlob === undefined;
+    const coverBlob = meta.coverBlob instanceof Blob ? meta.coverBlob : undefined;
+    const rest = { ...meta };
+    delete rest.coverBlob;
+    if (coverBlob) {
+        rest.hasLocalCover = true;
+    } else if (explicitClearCover) {
+        rest.hasLocalCover = false;
+    }
+    return {
+        lightMeta: withStateDirtyFlag(rest),
+        coverBlob,
+        explicitClearCover,
+    };
+}
+
+export function dataUrlToBlob(dataUrl: string): { blob: Blob; mime: string } | null {
+    if (typeof dataUrl !== 'string' || !dataUrl.startsWith('data:')) return null;
+    const match = dataUrl.match(/^data:([^;,]+);base64,([\s\S]+)$/i);
+    if (!match) return null;
+    const mime = match[1].trim().toLowerCase();
+    const b64 = match[2].replace(/\s+/g, '');
+    try {
+        let bytes: Uint8Array;
+        if (typeof Buffer !== 'undefined') {
+            const buf = Buffer.from(b64, 'base64');
+            bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+        } else {
+            const binary = atob(b64);
+            bytes = new Uint8Array(binary.length);
+            for (let i = 0; i < binary.length; i++) {
+                bytes[i] = binary.charCodeAt(i);
+            }
+        }
+        const copy = new Uint8Array(bytes.byteLength);
+        copy.set(bytes);
+        return { blob: new Blob([copy], { type: mime }), mime };
+    } catch {
+        return null;
+    }
+}
+
+export async function blobToDataUrl(blob: Blob, fallbackMime = 'application/octet-stream'): Promise<string> {
+    const mime = blob.type || fallbackMime;
+    const buf = await blob.arrayBuffer();
+    const bytes = new Uint8Array(buf);
+    if (typeof Buffer !== 'undefined') {
+        const b64 = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
+        return `data:${mime};base64,${b64}`;
+    }
+    const chunk = 0x8000;
+    let binary = '';
+    for (let i = 0; i < bytes.byteLength; i += chunk) {
+        binary += String.fromCharCode(...bytes.subarray(i, Math.min(bytes.byteLength, i + chunk)));
+    }
+    return `data:${mime};base64,${btoa(binary)}`;
+}
+
+function getOrCreateFontBlobUrl(assetId: string, blob: Blob): string | undefined {
+    if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+        return undefined;
+    }
+    const existing = fontBlobUrlCache.get(assetId);
+    if (existing) return existing;
+    const url = URL.createObjectURL(blob);
+    fontBlobUrlCache.set(assetId, url);
+    return url;
+}
+
+export async function getBookCoverBlob(bookId: BookId): Promise<Blob | undefined> {
+    return runTx(STORES.BOOK_COVERS, 'readonly', async s => {
+        const row = (await reqToPromise(s[STORES.BOOK_COVERS].get(bookId))) as
+            | BookCoverRecord
+            | undefined;
+        return row?.blob;
+    });
+}
+
+export async function putBookCoverBlob(bookId: BookId, blob: Blob): Promise<void> {
+    await runTx(STORES.BOOK_COVERS, 'readwrite', async s => {
+        await reqToPromise(
+            s[STORES.BOOK_COVERS].put({
+                bookId,
+                blob,
+                updatedAt: Date.now(),
+            } satisfies BookCoverRecord),
+        );
+    });
+}
+
+export async function deleteBookCoverBlob(bookId: BookId): Promise<void> {
+    await runTx(STORES.BOOK_COVERS, 'readwrite', async s => {
+        await reqToPromise(s[STORES.BOOK_COVERS].delete(bookId));
+    });
+}
+
 export async function listBookMetas(): Promise<BookMeta[]> {
     return runTx(STORES.BOOK_META, 'readonly', async s => {
         const list = (await reqToPromise(s[STORES.BOOK_META].getAll())) as BookMeta[];
         return list.sort((a, b) => (b.lastOpenedAt || b.addedAt) - (a.lastOpenedAt || a.addedAt));
     });
+}
+
+export async function loadLocalLibrarySnapshot(): Promise<{
+    localMetas: BookMeta[];
+    progressList: ReadingProgressRecord[];
+    collections: CollectionRecord[];
+    syncedBookStates: Record<BookId, StoredBookState>;
+}> {
+    return runTx(
+        [STORES.BOOK_META, STORES.READING_PROGRESS, STORES.COLLECTIONS, STORES.KV_SETTINGS],
+        'readonly',
+        async s => {
+            const [metasRaw, progressList, collectionsRaw, syncedRow] = await Promise.all([
+                reqToPromise<BookMeta[]>(s[STORES.BOOK_META].getAll()),
+                reqToPromise<ReadingProgressRecord[]>(s[STORES.READING_PROGRESS].getAll()),
+                reqToPromise<CollectionRecord[]>(s[STORES.COLLECTIONS].getAll()),
+                reqToPromise<KvEntry<Record<BookId, StoredBookState>> | undefined>(
+                    s[STORES.KV_SETTINGS].get(SYNCED_BOOK_STATES_KV),
+                ),
+            ]);
+            const localMetas = metasRaw.sort(
+                (a, b) => (b.lastOpenedAt || b.addedAt) - (a.lastOpenedAt || a.addedAt),
+            );
+            const collections = collectionsRaw
+                .filter(c => c.deletedAt === null)
+                .sort((a, b) => a.sortOrder - b.sortOrder || b.updatedAt - a.updatedAt);
+            return {
+                localMetas,
+                progressList,
+                collections,
+                syncedBookStates: syncedRow?.value ?? {},
+            };
+        },
+    );
 }
 
 export async function getBookMeta(id: BookId): Promise<BookMeta | undefined> {
@@ -449,8 +679,23 @@ export async function getBookMeta(id: BookId): Promise<BookMeta | undefined> {
 }
 
 export async function putBookMeta(meta: BookMeta): Promise<void> {
-    await runTx(STORES.BOOK_META, 'readwrite', async s => {
-        await reqToPromise(s[STORES.BOOK_META].put(meta));
+    const { lightMeta, coverBlob, explicitClearCover } = stripCoverForMetaStore(meta);
+    await runTx([STORES.BOOK_META, STORES.BOOK_COVERS], 'readwrite', async s => {
+        const ops: Array<Promise<unknown>> = [reqToPromise(s[STORES.BOOK_META].put(lightMeta))];
+        if (coverBlob) {
+            ops.push(
+                reqToPromise(
+                    s[STORES.BOOK_COVERS].put({
+                        bookId: meta.id,
+                        blob: coverBlob,
+                        updatedAt: Date.now(),
+                    } satisfies BookCoverRecord),
+                ),
+            );
+        } else if (explicitClearCover) {
+            ops.push(reqToPromise(s[STORES.BOOK_COVERS].delete(meta.id)));
+        }
+        await Promise.all(ops);
     });
 }
 
@@ -458,13 +703,28 @@ export async function patchExistingBook(
     id: BookId,
     change: (current: BookMeta) => BookMeta,
 ): Promise<BookMeta | undefined> {
-    return runTx(STORES.BOOK_META, 'readwrite', async s => {
+    return runTx([STORES.BOOK_META, STORES.BOOK_COVERS], 'readwrite', async s => {
         const store = s[STORES.BOOK_META];
         const meta = await reqToPromise<BookMeta | undefined>(store.get(id));
         if (!meta) return undefined;
-        const next = change(meta);
-        await reqToPromise(store.put(next));
-        return next;
+        const nextRaw = change(meta);
+        const { lightMeta, coverBlob, explicitClearCover } = stripCoverForMetaStore(nextRaw);
+        const ops: Array<Promise<unknown>> = [reqToPromise(store.put(lightMeta))];
+        if (coverBlob) {
+            ops.push(
+                reqToPromise(
+                    s[STORES.BOOK_COVERS].put({
+                        bookId: id,
+                        blob: coverBlob,
+                        updatedAt: Date.now(),
+                    } satisfies BookCoverRecord),
+                ),
+            );
+        } else if (explicitClearCover) {
+            ops.push(reqToPromise(s[STORES.BOOK_COVERS].delete(id)));
+        }
+        await Promise.all(ops);
+        return lightMeta;
     });
 }
 
@@ -472,9 +732,17 @@ export async function saveBookBundle(
     meta: BookMeta,
     payload: BookPayload,
     resources?: Map<string, { mime: string; blob: Blob }>,
+    sourceRevision?: string | null,
 ): Promise<void> {
-    const names = [STORES.BOOK_META, STORES.BOOK_PAYLOADS, STORES.BOOK_RESOURCES, STORES.KV_SETTINGS];
+    const names = [
+        STORES.BOOK_META,
+        STORES.BOOK_COVERS,
+        STORES.BOOK_PAYLOADS,
+        STORES.BOOK_RESOURCES,
+        STORES.KV_SETTINGS,
+    ];
     await runTx(names, 'readwrite', async s => {
+        if (sourceRevision !== undefined) await assertSourceRevision(sourceRevision, s[STORES.KV_SETTINGS]);
         // Parsing and downloading can outlive a concurrent shelf edit or restore.
         const current = await reqToPromise<BookMeta | undefined>(s[STORES.BOOK_META].get(meta.id));
         const row = await reqToPromise<KvEntry<Record<BookId, StoredBookState>> | undefined>(
@@ -484,10 +752,16 @@ export async function saveBookBundle(
         if (current && bookStateTime(current) >= bookStateTime(meta)) {
             meta = {
                 ...meta,
+                hasLocalCover: meta.hasLocalCover ?? current.hasLocalCover,
                 readingStatus: current.readingStatus ?? saved?.reading_status ?? 'unread',
                 collectionIds: current.collectionIds ?? saved?.collection_ids ?? [],
                 stateUpdatedAt: bookStateTime(current),
                 stateDirty: current.stateDirty,
+            };
+        } else if (current?.hasLocalCover && meta.hasLocalCover === undefined && !(meta.coverBlob instanceof Blob)) {
+            meta = {
+                ...meta,
+                hasLocalCover: true,
             };
         }
         if (saved && saved.updated_at > bookStateTime(meta)) {
@@ -499,10 +773,22 @@ export async function saveBookBundle(
                 stateDirty: Boolean(saved.pendingRestore),
             };
         }
+        const { lightMeta, coverBlob } = stripCoverForMetaStore(meta);
         const ops: Array<Promise<unknown>> = [
-            reqToPromise(s[STORES.BOOK_META].put(meta)),
+            reqToPromise(s[STORES.BOOK_META].put(lightMeta)),
             reqToPromise(s[STORES.BOOK_PAYLOADS].put(payload)),
         ];
+        if (coverBlob) {
+            ops.push(
+                reqToPromise(
+                    s[STORES.BOOK_COVERS].put({
+                        bookId: meta.id,
+                        blob: coverBlob,
+                        updatedAt: Date.now(),
+                    } satisfies BookCoverRecord),
+                ),
+            );
+        }
         if (resources) {
             const resStore = s[STORES.BOOK_RESOURCES];
             const existingKeys = (await reqToPromise(
@@ -573,10 +859,12 @@ export async function evictLocalBookContent(bookId: BookId): Promise<void> {
             if (existing) {
                 ops.push(
                     reqToPromise(
-                        s[STORES.BOOK_META].put({
-                            ...existing,
-                            hasLocalPayload: false,
-                        }),
+                        s[STORES.BOOK_META].put(
+                            withStateDirtyFlag({
+                                ...existing,
+                                hasLocalPayload: false,
+                            }),
+                        ),
                     ),
                 );
             }
@@ -588,13 +876,14 @@ export async function evictLocalBookContent(bookId: BookId): Promise<void> {
 export async function deleteLocalBookRecord(bookId: BookId): Promise<void> {
     evictHotPayloadCache(bookId);
     await runTx(
-        [STORES.BOOK_META, STORES.BOOK_PAYLOADS, STORES.BOOK_RESOURCES],
+        [STORES.BOOK_META, STORES.BOOK_COVERS, STORES.BOOK_PAYLOADS, STORES.BOOK_RESOURCES],
         'readwrite',
         async s => {
             const resStore = s[STORES.BOOK_RESOURCES];
             const keys = (await reqToPromise(resStore.index('by_book').getAllKeys(bookId))) as IDBValidKey[];
             await Promise.all([
                 reqToPromise(s[STORES.BOOK_META].delete(bookId)),
+                reqToPromise(s[STORES.BOOK_COVERS].delete(bookId)),
                 reqToPromise(s[STORES.BOOK_PAYLOADS].delete(bookId)),
                 ...keys.map(key => reqToPromise(resStore.delete(key))),
             ]);
@@ -679,7 +968,7 @@ export async function updateLocalBookState(
         size: number;
     },
 ): Promise<BookMeta | undefined> {
-    return runTx(STORES.BOOK_META, 'readwrite', async s => {
+    return runTx([STORES.BOOK_META, STORES.BOOK_COVERS], 'readwrite', async s => {
         const existing = (await reqToPromise(s[STORES.BOOK_META].get(bookId))) as BookMeta | undefined;
         const now = Date.now();
         if (!existing && !fallbackSeed) return undefined;
@@ -705,7 +994,7 @@ export async function updateLocalBookState(
         };
         const stateChanged =
             patch.readingStatus !== undefined || patch.collectionIds !== undefined;
-        const next: BookMeta = {
+        const nextRaw: BookMeta = {
             ...base,
             ...patch,
             readingStatus: patch.readingStatus ?? base.readingStatus ?? 'unread',
@@ -714,8 +1003,23 @@ export async function updateLocalBookState(
             stateUpdatedAt: stateChanged ? Math.max(now, bookStateTime(base) + 1) : bookStateTime(base),
             stateDirty: base.stateDirty || stateChanged,
         };
-        await reqToPromise(s[STORES.BOOK_META].put(next));
-        return next;
+        const { lightMeta, coverBlob, explicitClearCover } = stripCoverForMetaStore(nextRaw);
+        const ops: Array<Promise<unknown>> = [reqToPromise(s[STORES.BOOK_META].put(lightMeta))];
+        if (coverBlob) {
+            ops.push(
+                reqToPromise(
+                    s[STORES.BOOK_COVERS].put({
+                        bookId,
+                        blob: coverBlob,
+                        updatedAt: now,
+                    } satisfies BookCoverRecord),
+                ),
+            );
+        } else if (explicitClearCover) {
+            ops.push(reqToPromise(s[STORES.BOOK_COVERS].delete(bookId)));
+        }
+        await Promise.all(ops);
+        return lightMeta;
     });
 }
 
@@ -735,7 +1039,11 @@ export async function getReadingProgress(bookId: BookId): Promise<ReadingProgres
 
 export async function putReadingProgress(record: ReadingProgressRecord): Promise<void> {
     await runTx(STORES.READING_PROGRESS, 'readwrite', async s => {
-        await reqToPromise(s[STORES.READING_PROGRESS].put(record));
+        const store = s[STORES.READING_PROGRESS];
+        const current = record.dirty
+            ? await reqToPromise<ReadingProgressRecord | undefined>(store.get(record.bookId)) : undefined;
+        const updatedAt = current ? Math.max(record.updatedAt, current.updatedAt + 1) : record.updatedAt;
+        await reqToPromise(store.put(withDirtyFlag({ ...record, updatedAt })));
     });
 }
 
@@ -760,23 +1068,70 @@ export async function listBookAnnotations(bookId: BookId): Promise<AnnotationRec
 
 export async function putAnnotation(record: AnnotationRecord): Promise<void> {
     await runTx(STORES.ANNOTATIONS, 'readwrite', async s => {
-        await reqToPromise(s[STORES.ANNOTATIONS].put(record));
+        await reqToPromise(s[STORES.ANNOTATIONS].put(withDirtyFlag(record)));
+    });
+}
+
+function changedAnnotation(record: AnnotationRecord, deleted: boolean): AnnotationRecord {
+    const now = Math.max(Date.now(), record.updatedAt + 1);
+    return { ...record, updatedAt: now, deletedAt: deleted ? now : null, dirty: true };
+}
+
+export async function editAnnotation(
+    id: string,
+    patch: Partial<Pick<AnnotationRecord, 'color' | 'note'>>,
+): Promise<AnnotationRecord | undefined> {
+    return runTx(STORES.ANNOTATIONS, 'readwrite', async s => {
+        const store = s[STORES.ANNOTATIONS];
+        const current = await reqToPromise<AnnotationRecord | undefined>(store.get(id));
+        if (!current || current.deletedAt !== null) return;
+        const updated = changedAnnotation(current, false);
+        if (patch.color !== undefined) updated.color = patch.color;
+        if (patch.note !== undefined) updated.note = patch.note.trim();
+        await reqToPromise(store.put(withDirtyFlag(updated)));
+        return updated;
     });
 }
 
 export async function softDeleteAnnotation(id: string): Promise<AnnotationRecord | undefined> {
     return runTx(STORES.ANNOTATIONS, 'readwrite', async s => {
-        const existing = (await reqToPromise(s[STORES.ANNOTATIONS].get(id))) as AnnotationRecord | undefined;
-        if (!existing || existing.deletedAt !== null) return existing;
-        const now = Date.now();
-        const updated: AnnotationRecord = {
-            ...existing,
-            deletedAt: now,
-            updatedAt: now,
-            dirty: true,
-        };
-        await reqToPromise(s[STORES.ANNOTATIONS].put(updated));
-        return updated;
+        const store = s[STORES.ANNOTATIONS];
+        const current = await reqToPromise<AnnotationRecord | undefined>(store.get(id));
+        if (!current || current.deletedAt !== null) return;
+        const deleted = changedAnnotation(current, true);
+        await reqToPromise(store.put(withDirtyFlag(deleted)));
+        return deleted;
+    });
+}
+
+async function findBookmark(store: IDBObjectStore, target: AnnotationRecord) {
+    const rows = await reqToPromise<AnnotationRecord[]>(store.index('by_book').getAll(target.bookId));
+    return rows.find(row => isNearbyBookmark(row, target.locator));
+}
+
+export async function toggleStoredBookmark(bookmark: AnnotationRecord): Promise<AnnotationRecord> {
+    // Resolve the target in the same transaction as the change, including across tabs.
+    return runTx(STORES.ANNOTATIONS, 'readwrite', async s => {
+        const store = s[STORES.ANNOTATIONS];
+        const current = await findBookmark(store, bookmark);
+        const next = current ? changedAnnotation(current, true) : bookmark;
+        await reqToPromise(store.put(withDirtyFlag(next)));
+        return next;
+    });
+}
+
+export async function restoreDeletedAnnotation(deleted: AnnotationRecord): Promise<AnnotationRecord | undefined> {
+    return runTx(STORES.ANNOTATIONS, 'readwrite', async s => {
+        const store = s[STORES.ANNOTATIONS];
+        const current = await reqToPromise<AnnotationRecord | undefined>(store.get(deleted.id));
+        if (
+            !current || current.bookId !== deleted.bookId || current.deletedAt === null ||
+            current.deletedAt !== deleted.deletedAt || current.updatedAt !== deleted.updatedAt
+        ) return;
+        if (current.kind === 'bookmark' && await findBookmark(store, current)) return;
+        const restored = changedAnnotation(current, false);
+        await reqToPromise(store.put(withDirtyFlag(restored)));
+        return restored;
     });
 }
 
@@ -792,7 +1147,11 @@ export async function listCollections(includeDeleted = false): Promise<Collectio
 
 export async function putCollection(record: CollectionRecord): Promise<void> {
     await runTx(STORES.COLLECTIONS, 'readwrite', async s => {
-        await reqToPromise(s[STORES.COLLECTIONS].put(record));
+        const store = s[STORES.COLLECTIONS];
+        const current = record.dirty
+            ? await reqToPromise<CollectionRecord | undefined>(store.get(record.id)) : undefined;
+        const updatedAt = current ? Math.max(record.updatedAt, current.updatedAt + 1) : record.updatedAt;
+        await reqToPromise(store.put(withDirtyFlag({ ...record, updatedAt })));
     });
 }
 
@@ -801,26 +1160,31 @@ export async function softDeleteCollection(id: string): Promise<void> {
     await runTx([STORES.COLLECTIONS, STORES.BOOK_META, STORES.KV_SETTINGS], 'readwrite', async s => {
         const existing = (await reqToPromise(s[STORES.COLLECTIONS].get(id))) as CollectionRecord | undefined;
         if (existing && existing.deletedAt === null) {
+            const timestamp = Math.max(now, existing.updatedAt + 1);
             await reqToPromise(
-                s[STORES.COLLECTIONS].put({
-                    ...existing,
-                    deletedAt: now,
-                    updatedAt: now,
-                    dirty: true,
-                }),
+                s[STORES.COLLECTIONS].put(
+                    withDirtyFlag({
+                        ...existing,
+                        deletedAt: timestamp,
+                        updatedAt: timestamp,
+                        dirty: true,
+                    }),
+                ),
             );
         }
         const metas = (await reqToPromise(s[STORES.BOOK_META].getAll())) as BookMeta[];
         for (const meta of metas) {
             if (meta.collectionIds.includes(id)) {
                 await reqToPromise(
-                    s[STORES.BOOK_META].put({
-                        ...meta,
-                        collectionIds: meta.collectionIds.filter(cid => cid !== id),
-                        stateUpdatedAt: Math.max(now, bookStateTime(meta) + 1),
-                        updatedAt: now,
-                        stateDirty: true,
-                    }),
+                    s[STORES.BOOK_META].put(
+                        withStateDirtyFlag({
+                            ...meta,
+                            collectionIds: meta.collectionIds.filter(cid => cid !== id),
+                            stateUpdatedAt: Math.max(now, bookStateTime(meta) + 1),
+                            updatedAt: now,
+                            stateDirty: true,
+                        }),
+                    ),
                 );
             }
         }
@@ -835,7 +1199,7 @@ export async function softDeleteCollection(id: string): Promise<void> {
                     nextMap[bookKey] = {
                         ...st,
                         collection_ids: st.collection_ids.filter(cid => cid !== id),
-                        updated_at: now,
+                        updated_at: Math.max(now, st.updated_at + 1),
                     };
                     touched = true;
                 }
@@ -864,7 +1228,9 @@ export async function addReadingSession(session: ReadingSessionRecord): Promise<
 
 export async function addReadingSessions(sessions: ReadingSessionRecord[]): Promise<void> {
     await runTx(STORES.READING_SESSIONS, 'readwrite', async s => {
-        await Promise.all(sessions.map(session => reqToPromise(s[STORES.READING_SESSIONS].put(session))));
+        await Promise.all(
+            sessions.map(session => reqToPromise(s[STORES.READING_SESSIONS].put(withUnsyncedFlag(session)))),
+        );
     });
 }
 
@@ -899,24 +1265,260 @@ export async function deleteKv(key: string): Promise<void> {
     });
 }
 
+async function hydratePrefsWithWallpaperAsset(
+    saved: Partial<ReaderPreferences> | undefined,
+    wallpaperAsset: BinaryAssetRecord | undefined,
+): Promise<ReaderPreferences> {
+    const merged = mergeReaderPreferences(saved);
+    if (!merged.backgroundImage.dataUrl && merged.backgroundImage.assetId && wallpaperAsset?.blob) {
+        const dataUrl = await blobToDataUrl(wallpaperAsset.blob, wallpaperAsset.mime);
+        return {
+            ...merged,
+            backgroundImage: {
+                ...merged.backgroundImage,
+                dataUrl,
+                assetId: WALLPAPER_ASSET_ID,
+            },
+        };
+    }
+    if (!merged.backgroundImage.dataUrl && merged.backgroundImage.assetId && !wallpaperAsset?.blob) {
+        const bgRest = { ...merged.backgroundImage };
+        delete bgRest.assetId;
+        return {
+            ...merged,
+            backgroundImage: {
+                ...bgRest,
+                enabled: false,
+            },
+        };
+    }
+    return merged;
+}
+
+async function hydrateFontsWithAssets(
+    rawFonts: ImportedFont[],
+    assetsById: Map<string, BinaryAssetRecord>,
+): Promise<ImportedFont[]> {
+    const out: ImportedFont[] = [];
+    for (const font of rawFonts) {
+        const assetKey = font.assetId ?? `font:${font.id}`;
+        const asset = assetsById.get(assetKey);
+        if (asset?.blob) {
+            const blobUrl = getOrCreateFontBlobUrl(assetKey, asset.blob);
+            const dataUrl =
+                font.dataUrl || (blobUrl ? '' : await blobToDataUrl(asset.blob, font.mime));
+            out.push({ ...font, assetId: assetKey, blobUrl, dataUrl });
+        } else {
+            out.push(font);
+        }
+    }
+    return out;
+}
+
 export async function getPreferences(): Promise<ReaderPreferences> {
-    const saved = await getKv<Partial<ReaderPreferences>>('reader_preferences');
-    return mergeReaderPreferences(saved);
+    const { saved, wallpaper } = await runTx(
+        [STORES.KV_SETTINGS, STORES.ASSETS],
+        'readonly',
+        async s => {
+            const [prefRow, wpRow] = await Promise.all([
+                reqToPromise<KvEntry<Partial<ReaderPreferences>> | undefined>(
+                    s[STORES.KV_SETTINGS].get('reader_preferences'),
+                ),
+                reqToPromise<BinaryAssetRecord | undefined>(s[STORES.ASSETS].get(WALLPAPER_ASSET_ID)),
+            ]);
+            return { saved: prefRow?.value, wallpaper: wpRow };
+        },
+    );
+    return hydratePrefsWithWallpaperAsset(saved, wallpaper);
 }
 
 export async function savePreferences(prefs: ReaderPreferences, dirty = true): Promise<void> {
-    await setKv('reader_preferences', prefs);
-    if (dirty) {
-        await setKv('preferences_dirty', true);
+    const bgDataUrl = sanitizeWallpaperDataUrl(prefs.backgroundImage?.dataUrl);
+    const shouldOffload = bgDataUrl.startsWith('data:image/');
+    const converted = shouldOffload ? dataUrlToBlob(bgDataUrl) : null;
+    const clearWallpaper = !converted && !bgDataUrl && !prefs.backgroundImage?.assetId;
+    const storedPrefs: ReaderPreferences = converted
+        ? {
+              ...prefs,
+              backgroundImage: {
+                  ...prefs.backgroundImage,
+                  dataUrl: '',
+                  assetId: WALLPAPER_ASSET_ID,
+              },
+          }
+        : clearWallpaper
+          ? {
+                ...prefs,
+                backgroundImage: {
+                    ...prefs.backgroundImage,
+                    enabled: false,
+                    dataUrl: '',
+                    assetId: undefined,
+                },
+            }
+          : prefs;
+    if (clearWallpaper && storedPrefs.backgroundImage) {
+        delete storedPrefs.backgroundImage.assetId;
     }
+
+    await runTx([STORES.KV_SETTINGS, STORES.ASSETS], 'readwrite', async s => {
+        const store = s[STORES.KV_SETTINGS];
+        const previous = dirty
+            ? await reqToPromise<KvEntry<ReaderPreferences> | undefined>(store.get('reader_preferences')) : undefined;
+        const updatedAt = previous
+            ? Math.max(storedPrefs.updatedAt, (previous.value.updatedAt ?? 0) + 1)
+            : storedPrefs.updatedAt;
+        const ops: Array<Promise<unknown>> = [
+            reqToPromise(store.put({ key: 'reader_preferences', value: { ...storedPrefs, updatedAt } })),
+        ];
+        if (dirty) {
+            ops.push(reqToPromise(s[STORES.KV_SETTINGS].put({ key: 'preferences_dirty', value: true })));
+        }
+        if (converted) {
+            ops.push(
+                reqToPromise(
+                    s[STORES.ASSETS].put({
+                        id: WALLPAPER_ASSET_ID,
+                        mime: converted.mime,
+                        blob: converted.blob,
+                        updatedAt: Date.now(),
+                    } satisfies BinaryAssetRecord),
+                ),
+            );
+        } else if (clearWallpaper) {
+            ops.push(reqToPromise(s[STORES.ASSETS].delete(WALLPAPER_ASSET_ID)));
+        }
+        await Promise.all(ops);
+    });
 }
 
 export async function listImportedFonts(): Promise<ImportedFont[]> {
-    return (await getKv<ImportedFont[]>('imported_fonts')) ?? [];
+    const { rawFonts, assets } = await runTx(
+        [STORES.KV_SETTINGS, STORES.ASSETS],
+        'readonly',
+        async s => {
+            const [row, allAssets] = await Promise.all([
+                reqToPromise<KvEntry<ImportedFont[]> | undefined>(
+                    s[STORES.KV_SETTINGS].get('imported_fonts'),
+                ),
+                reqToPromise<BinaryAssetRecord[]>(s[STORES.ASSETS].getAll()),
+            ]);
+            return { rawFonts: row?.value ?? [], assets: allAssets };
+        },
+    );
+    const byId = new Map(assets.map(a => [a.id, a]));
+    return hydrateFontsWithAssets(rawFonts, byId);
 }
 
 export async function saveImportedFonts(fonts: ImportedFont[]): Promise<void> {
-    await setKv('imported_fonts', fonts);
+    const now = Date.now();
+    const keepAssetIds = new Set<string>();
+    const toStoreAssets: BinaryAssetRecord[] = [];
+    const lightFonts: ImportedFont[] = [];
+
+    for (const f of fonts) {
+        const assetKey = f.assetId ?? `font:${f.id}`;
+        const parsed = f.dataUrl ? dataUrlToBlob(f.dataUrl) : null;
+        if (parsed) {
+            keepAssetIds.add(assetKey);
+            toStoreAssets.push({
+                id: assetKey,
+                mime: f.mime || parsed.mime,
+                blob: parsed.blob,
+                updatedAt: now,
+            });
+            getOrCreateFontBlobUrl(assetKey, parsed.blob);
+            lightFonts.push({
+                id: f.id,
+                name: f.name,
+                mime: f.mime || parsed.mime,
+                assetId: assetKey,
+                dataUrl: '',
+            });
+        } else if (f.assetId) {
+            keepAssetIds.add(assetKey);
+            lightFonts.push({
+                id: f.id,
+                name: f.name,
+                mime: f.mime,
+                assetId: assetKey,
+                dataUrl: '',
+            });
+        } else {
+            lightFonts.push(f);
+        }
+    }
+
+    await runTx([STORES.KV_SETTINGS, STORES.ASSETS], 'readwrite', async s => {
+        const allKeys = (await reqToPromise(s[STORES.ASSETS].getAllKeys())) as string[];
+        const ops: Array<Promise<unknown>> = [
+            reqToPromise(s[STORES.KV_SETTINGS].put({ key: 'imported_fonts', value: lightFonts })),
+            ...toStoreAssets.map(rec => reqToPromise(s[STORES.ASSETS].put(rec))),
+        ];
+        for (const key of allKeys) {
+            if (typeof key === 'string' && key.startsWith('font:') && !keepAssetIds.has(key)) {
+                ops.push(reqToPromise(s[STORES.ASSETS].delete(key)));
+                const oldUrl = fontBlobUrlCache.get(key);
+                if (oldUrl) {
+                    fontBlobUrlCache.delete(key);
+                    if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+                        URL.revokeObjectURL(oldUrl);
+                    }
+                }
+            }
+        }
+        await Promise.all(ops);
+    });
+}
+
+export async function loadReaderBootstrapSnapshot(): Promise<{
+    preferences: ReaderPreferences;
+    importedFonts: ImportedFont[];
+    allAnnotations: AnnotationRecord[];
+    deviceId: string | undefined;
+    deviceName: string | undefined;
+}> {
+    const raw = await runTx(
+        [STORES.KV_SETTINGS, STORES.ANNOTATIONS, STORES.ASSETS],
+        'readonly',
+        async s => {
+            const [prefRow, fontsRow, devIdRow, devNameRow, annsRaw, assets] = await Promise.all([
+                reqToPromise<KvEntry<Partial<ReaderPreferences>> | undefined>(
+                    s[STORES.KV_SETTINGS].get('reader_preferences'),
+                ),
+                reqToPromise<KvEntry<ImportedFont[]> | undefined>(
+                    s[STORES.KV_SETTINGS].get('imported_fonts'),
+                ),
+                reqToPromise<KvEntry<string> | undefined>(s[STORES.KV_SETTINGS].get('device_id')),
+                reqToPromise<KvEntry<string> | undefined>(s[STORES.KV_SETTINGS].get('device_name')),
+                reqToPromise<AnnotationRecord[]>(s[STORES.ANNOTATIONS].getAll()),
+                reqToPromise<BinaryAssetRecord[]>(s[STORES.ASSETS].getAll()),
+            ]);
+            return {
+                savedPrefs: prefRow?.value,
+                rawFonts: fontsRow?.value ?? [],
+                deviceId: devIdRow?.value,
+                deviceName: devNameRow?.value,
+                annsRaw,
+                assets,
+            };
+        },
+    );
+    const byId = new Map(raw.assets.map(a => [a.id, a]));
+    const [preferences, importedFonts] = await Promise.all([
+        hydratePrefsWithWallpaperAsset(raw.savedPrefs, byId.get(WALLPAPER_ASSET_ID)),
+        hydrateFontsWithAssets(raw.rawFonts, byId),
+    ]);
+    const allAnnotations = raw.annsRaw
+        .filter(a => a.deletedAt === null)
+        .sort((a, b) => b.createdAt - a.createdAt);
+    return {
+        preferences,
+        importedFonts,
+        allAnnotations,
+        deviceId: raw.deviceId,
+        deviceName: raw.deviceName,
+    };
 }
 
 export async function getSyncedBookStates(): Promise<Record<BookId, StoredBookState>> {
@@ -934,6 +1536,21 @@ export async function getOrCreateDeviceId(): Promise<string> {
     return generated;
 }
 
+export const SOURCE_REVISION_KEY = 'source_revision_v1';
+
+export async function loadSourceRevision(): Promise<string | null> {
+    return (await getKv<string>(SOURCE_REVISION_KEY)) ?? null;
+}
+
+export async function assertSourceRevision(expected: string | null, store?: IDBObjectStore): Promise<void> {
+    const current = store
+        ? (await reqToPromise<KvEntry<string> | undefined>(store.get(SOURCE_REVISION_KEY)))?.value ?? null
+        : await loadSourceRevision();
+    if (current !== expected) {
+        throw new Error('Book sources changed in another tab. Reload the app before continuing.');
+    }
+}
+
 export async function getSyncCursor(syncKey: string): Promise<number> {
     return (await getKv<number>(`sync_cursor:${syncKey}`)) ?? 0;
 }
@@ -946,8 +1563,16 @@ export async function getCatalogVersion(sourceId: string): Promise<string> {
     return (await getKv<string>(`catalog_version:${sourceId}`)) ?? '';
 }
 
-export async function setCatalogVersion(sourceId: string, version: string): Promise<void> {
-    await setKv(`catalog_version:${sourceId}`, version);
+export async function setCatalogVersion(
+    sourceId: string,
+    version: string,
+    expectedRevision?: string | null,
+): Promise<void> {
+    await runTx(STORES.KV_SETTINGS, 'readwrite', async stores => {
+        const store = stores[STORES.KV_SETTINGS];
+        if (expectedRevision !== undefined) await assertSourceRevision(expectedRevision, store);
+        await reqToPromise(store.put({ key: `catalog_version:${sourceId}`, value: version }));
+    });
 }
 
 // ── Delta Sync Serialization & Merge (OBLP v1) ──────────────────────────────
@@ -988,6 +1613,17 @@ export const EMPTY_SENT_TIMESTAMPS: SentSyncTimestamps = {
     preferencesUpdatedAt: 0,
 };
 
+export function syncKeysForPayload(payload: SyncChangesPayload): DirtySyncKeys {
+    return {
+        collectionIds: payload.collections?.map(c => c.id) ?? [],
+        bookStateIds: payload.book_states?.map(b => b.book_key) ?? [],
+        progressIds: payload.reading_progress?.map(p => p.book_key) ?? [],
+        annotationIds: payload.annotations?.map(a => a.id) ?? [],
+        sessionIds: payload.reading_sessions?.map(s => s.id) ?? [],
+        preferencesDirty: Boolean(payload.preferences),
+    };
+}
+
 export async function collectDirtySyncBatch(): Promise<{
     payload: SyncChangesPayload;
     dirtyKeys: DirtySyncKeys;
@@ -1004,28 +1640,24 @@ export async function collectDirtySyncBatch(): Promise<{
         ],
         'readonly',
         async s => {
-            const cols = ((await reqToPromise(s[STORES.COLLECTIONS].getAll())) as CollectionRecord[]).filter(
-                c => c.dirty,
-            );
-            const metas = ((await reqToPromise(s[STORES.BOOK_META].getAll())) as BookMeta[]).filter(
-                m => m.stateDirty,
-            );
-            const prog = ((await reqToPromise(
-                s[STORES.READING_PROGRESS].getAll(),
-            )) as ReadingProgressRecord[]).filter(p => p.dirty);
-            const anns = ((await reqToPromise(s[STORES.ANNOTATIONS].getAll())) as AnnotationRecord[]).filter(
-                a => a.dirty,
-            );
-            const sess = ((await reqToPromise(
-                s[STORES.READING_SESSIONS].getAll(),
-            )) as ReadingSessionRecord[]).filter(r => !r.synced);
-            const prefDirtyRow = (await reqToPromise(
-                s[STORES.KV_SETTINGS].get('preferences_dirty'),
-            )) as KvEntry<boolean> | undefined;
+            const [cols, metas, prog, anns, sess, prefDirtyRow, prefRow] = await Promise.all([
+                reqToPromise<CollectionRecord[]>(s[STORES.COLLECTIONS].index('by_dirtyFlag').getAll(1)),
+                reqToPromise<BookMeta[]>(s[STORES.BOOK_META].index('by_stateDirtyFlag').getAll(1)),
+                reqToPromise<ReadingProgressRecord[]>(
+                    s[STORES.READING_PROGRESS].index('by_dirtyFlag').getAll(1),
+                ),
+                reqToPromise<AnnotationRecord[]>(s[STORES.ANNOTATIONS].index('by_dirtyFlag').getAll(1)),
+                reqToPromise<ReadingSessionRecord[]>(
+                    s[STORES.READING_SESSIONS].index('by_unsyncedFlag').getAll(1),
+                ),
+                reqToPromise<KvEntry<boolean> | undefined>(
+                    s[STORES.KV_SETTINGS].get('preferences_dirty'),
+                ),
+                reqToPromise<KvEntry<ReaderPreferences> | undefined>(
+                    s[STORES.KV_SETTINGS].get('reader_preferences'),
+                ),
+            ]);
             const prefDirty = Boolean(prefDirtyRow?.value);
-            const prefRow = (await reqToPromise(
-                s[STORES.KV_SETTINGS].get('reader_preferences'),
-            )) as KvEntry<ReaderPreferences> | undefined;
 
             const payload: SyncChangesPayload = {
                 collections: cols.map(c => ({
@@ -1075,13 +1707,11 @@ export async function collectDirtySyncBatch(): Promise<{
                                   void _omitUpdated;
                                   return {
                                       ...rest,
-                                      // Avoid bloating remote JSON sync with multi-hundred-KB inline wallpaper data URLs
                                       backgroundImage: {
-                                          ...merged.backgroundImage,
-                                          dataUrl:
-                                              merged.backgroundImage.dataUrl.length <= 4096
-                                                  ? merged.backgroundImage.dataUrl
-                                                  : '',
+                                          enabled: false,
+                                          blurPx: merged.backgroundImage.blurPx,
+                                          opacity: merged.backgroundImage.opacity,
+                                          dataUrl: '',
                                       },
                                   };
                               })(),
@@ -1090,15 +1720,7 @@ export async function collectDirtySyncBatch(): Promise<{
                         : undefined,
             };
 
-            const dirtyKeys: DirtySyncKeys = {
-                collectionIds: cols.map(c => c.id),
-                bookStateIds: metas.map(m => m.id),
-                progressIds: prog.map(p => p.bookId),
-                annotationIds: anns.map(a => a.id),
-                sessionIds: sess.map(r => r.id),
-                preferencesDirty: prefDirty,
-            };
-
+            const dirtyKeys = syncKeysForPayload(payload);
             const sentSnapshotTimestamps: SentSyncTimestamps = {
                 collections: Object.fromEntries(cols.map(c => [c.id, c.updatedAt])),
                 bookStates: Object.fromEntries(metas.map(m => [m.id, bookStateTime(m)])),
@@ -1120,7 +1742,12 @@ export async function applySyncDelta(
     response: SyncResponse,
     sentDirtyKeys: DirtySyncKeys = EMPTY_DIRTY_KEYS,
     sentSnapshotTimestamps: SentSyncTimestamps = EMPTY_SENT_TIMESTAMPS,
+    expectedCursor?: number,
+    expectedRevision?: string | null,
 ): Promise<{ remoteProgressOffer?: ReadingProgressRecord }> {
+    if (response.deltas.preferences && !hasPreferenceValues(response.deltas.preferences.preferences)) {
+        throw new Error('Invalid reader preferences in sync response');
+    }
     let remoteProgressOffer: ReadingProgressRecord | undefined;
 
     await runTx(
@@ -1131,40 +1758,52 @@ export async function applySyncDelta(
             STORES.ANNOTATIONS,
             STORES.READING_SESSIONS,
             STORES.KV_SETTINGS,
+            STORES.ASSETS,
         ],
         'readwrite',
         async s => {
+            if (expectedRevision !== undefined) {
+                await assertSourceRevision(expectedRevision, s[STORES.KV_SETTINGS]);
+            }
+            if (expectedCursor !== undefined) {
+                const row = await reqToPromise<KvEntry<number> | undefined>(
+                    s[STORES.KV_SETTINGS].get(`sync_cursor:${syncKey}`),
+                );
+                if ((row?.value ?? 0) !== expectedCursor) {
+                    throw new Error('The sync cursor changed in another tab. Please sync again.');
+                }
+            }
             // Clear dirty flags only if local entity was not modified again while sync was in-flight
             for (const cid of sentDirtyKeys.collectionIds) {
                 const cur = (await reqToPromise(s[STORES.COLLECTIONS].get(cid))) as CollectionRecord | undefined;
-                if (cur && cur.updatedAt <= (sentSnapshotTimestamps.collections[cid] ?? Infinity)) {
-                    await reqToPromise(s[STORES.COLLECTIONS].put({ ...cur, dirty: false }));
+                if (cur && cur.updatedAt === sentSnapshotTimestamps.collections[cid]) {
+                    await reqToPromise(s[STORES.COLLECTIONS].put(withDirtyFlag({ ...cur, dirty: false })));
                 }
             }
             for (const bid of sentDirtyKeys.progressIds) {
                 const cur = (await reqToPromise(s[STORES.READING_PROGRESS].get(bid))) as ReadingProgressRecord | undefined;
-                if (cur && cur.updatedAt <= (sentSnapshotTimestamps.progress[bid] ?? Infinity)) {
-                    await reqToPromise(s[STORES.READING_PROGRESS].put({ ...cur, dirty: false }));
+                if (cur && cur.updatedAt === sentSnapshotTimestamps.progress[bid]) {
+                    await reqToPromise(s[STORES.READING_PROGRESS].put(withDirtyFlag({ ...cur, dirty: false })));
                 }
             }
             for (const aid of sentDirtyKeys.annotationIds) {
                 const cur = (await reqToPromise(s[STORES.ANNOTATIONS].get(aid))) as AnnotationRecord | undefined;
-                if (cur && cur.updatedAt <= (sentSnapshotTimestamps.annotations[aid] ?? Infinity)) {
-                    await reqToPromise(s[STORES.ANNOTATIONS].put({ ...cur, dirty: false }));
+                if (cur && cur.updatedAt === sentSnapshotTimestamps.annotations[aid]) {
+                    await reqToPromise(s[STORES.ANNOTATIONS].put(withDirtyFlag({ ...cur, dirty: false })));
                 }
             }
             for (const sid of sentDirtyKeys.sessionIds) {
                 const cur = (await reqToPromise(s[STORES.READING_SESSIONS].get(sid))) as ReadingSessionRecord | undefined;
-                const sentDuration = sentSnapshotTimestamps.sessions[sid] ?? Infinity;
-                if (cur && !cur.synced && cur.durationSec <= sentDuration) {
-                    await reqToPromise(s[STORES.READING_SESSIONS].put({ ...cur, synced: true }));
+                const sentDuration = sentSnapshotTimestamps.sessions[sid];
+                if (cur && !cur.synced && cur.durationSec === sentDuration) {
+                    await reqToPromise(s[STORES.READING_SESSIONS].put(withUnsyncedFlag({ ...cur, synced: true })));
                 }
             }
             if (sentDirtyKeys.preferencesDirty) {
                 const prefRow = (await reqToPromise(
                     s[STORES.KV_SETTINGS].get('reader_preferences'),
                 )) as KvEntry<ReaderPreferences> | undefined;
-                if (!prefRow || (prefRow.value.updatedAt || 0) <= sentSnapshotTimestamps.preferencesUpdatedAt) {
+                if (!prefRow || (prefRow.value.updatedAt || 0) === sentSnapshotTimestamps.preferencesUpdatedAt) {
                     await reqToPromise(s[STORES.KV_SETTINGS].put({ key: 'preferences_dirty', value: false }));
                 }
             }
@@ -1174,17 +1813,23 @@ export async function applySyncDelta(
             // Apply remote delta changes
             for (const remoteCol of deltas.collections ?? []) {
                 const cur = (await reqToPromise(s[STORES.COLLECTIONS].get(remoteCol.id))) as CollectionRecord | undefined;
+                // An echoed deletion may contain placeholders for over-limit text.
+                // The acknowledgement above already cleared the matching dirty flag.
+                if (cur && cur.deletedAt !== null && cur.deletedAt === remoteCol.deleted_at &&
+                    cur.updatedAt === remoteCol.updated_at) continue;
                 if (!cur || remoteCol.updated_at >= cur.updatedAt) {
                     await reqToPromise(
-                        s[STORES.COLLECTIONS].put({
-                            id: remoteCol.id,
-                            name: remoteCol.name,
-                            description: remoteCol.description,
-                            sortOrder: remoteCol.sort_order,
-                            updatedAt: remoteCol.updated_at,
-                            deletedAt: remoteCol.deleted_at,
-                            dirty: false,
-                        }),
+                        s[STORES.COLLECTIONS].put(
+                            withDirtyFlag({
+                                id: remoteCol.id,
+                                name: remoteCol.name,
+                                description: remoteCol.description,
+                                sortOrder: remoteCol.sort_order,
+                                updatedAt: remoteCol.updated_at,
+                                deletedAt: remoteCol.deleted_at,
+                                dirty: false,
+                            }),
+                        ),
                     );
                 }
             }
@@ -1204,9 +1849,15 @@ export async function applySyncDelta(
                     if (!syncedMap[bid] || accepted.updated_at >= syncedMap[bid].updated_at) {
                         syncedMap[bid] = accepted;
                     }
-                    await reqToPromise(s[STORES.BOOK_META].put({
-                        ...cur, stateDirty: false, stateUpdatedAt: accepted.updated_at,
-                    }));
+                    await reqToPromise(
+                        s[STORES.BOOK_META].put(
+                            withStateDirtyFlag({
+                                ...cur,
+                                stateDirty: false,
+                                stateUpdatedAt: accepted.updated_at,
+                            }),
+                        ),
+                    );
                 }
 
                 for (const remoteState of deltas.book_states ?? []) {
@@ -1218,14 +1869,16 @@ export async function applySyncDelta(
                     )) as BookMeta | undefined;
                     if (cur && remoteState.updated_at >= bookStateTime(cur)) {
                         await reqToPromise(
-                            s[STORES.BOOK_META].put({
-                                ...cur,
-                                readingStatus: remoteState.reading_status,
-                                collectionIds: remoteState.collection_ids,
-                                updatedAt: Math.max(cur.updatedAt, remoteState.updated_at),
-                                stateUpdatedAt: remoteState.updated_at,
-                                stateDirty: false,
-                            }),
+                            s[STORES.BOOK_META].put(
+                                withStateDirtyFlag({
+                                    ...cur,
+                                    readingStatus: remoteState.reading_status,
+                                    collectionIds: remoteState.collection_ids,
+                                    updatedAt: Math.max(cur.updatedAt, remoteState.updated_at),
+                                    stateUpdatedAt: remoteState.updated_at,
+                                    stateDirty: false,
+                                }),
+                            ),
                         );
                     }
                 }
@@ -1258,27 +1911,32 @@ export async function applySyncDelta(
                     remoteProgressOffer = nextRecord;
                 }
                 if (!cur || remoteProg.updated_at >= cur.updatedAt) {
-                    await reqToPromise(s[STORES.READING_PROGRESS].put(nextRecord));
+                    await reqToPromise(s[STORES.READING_PROGRESS].put(withDirtyFlag(nextRecord)));
                 }
             }
 
             for (const remoteAnn of deltas.annotations ?? []) {
                 const cur = (await reqToPromise(s[STORES.ANNOTATIONS].get(remoteAnn.id))) as AnnotationRecord | undefined;
+                // Keep the original local selection available for Undo after a deletion echo.
+                if (cur && cur.bookId === remoteAnn.book_key && cur.deletedAt !== null &&
+                    cur.deletedAt === remoteAnn.deleted_at && cur.updatedAt === remoteAnn.updated_at) continue;
                 if (!cur || remoteAnn.updated_at >= cur.updatedAt) {
                     await reqToPromise(
-                        s[STORES.ANNOTATIONS].put({
-                            id: remoteAnn.id,
-                            bookId: remoteAnn.book_key,
-                            kind: remoteAnn.kind,
-                            color: remoteAnn.color,
-                            quote: remoteAnn.quote,
-                            note: remoteAnn.note,
-                            locator: remoteAnn.locator,
-                            createdAt: remoteAnn.created_at,
-                            updatedAt: remoteAnn.updated_at,
-                            deletedAt: remoteAnn.deleted_at,
-                            dirty: false,
-                        }),
+                        s[STORES.ANNOTATIONS].put(
+                            withDirtyFlag({
+                                id: remoteAnn.id,
+                                bookId: remoteAnn.book_key,
+                                kind: remoteAnn.kind,
+                                color: remoteAnn.color ?? null,
+                                quote: remoteAnn.quote,
+                                note: remoteAnn.note,
+                                locator: remoteAnn.locator,
+                                createdAt: remoteAnn.created_at,
+                                updatedAt: remoteAnn.updated_at,
+                                deletedAt: remoteAnn.deleted_at,
+                                dirty: false,
+                            }),
+                        ),
                     );
                 }
             }
@@ -1290,16 +1948,18 @@ export async function applySyncDelta(
                 )) as ReadingSessionRecord | undefined;
                 if (!cur) {
                     await reqToPromise(
-                        s[STORES.READING_SESSIONS].put({
-                            id: remoteSess.id,
-                            bookId: remoteSess.book_key,
-                            dateKey: remoteSess.date_key,
-                            durationSec: remoteSess.duration_sec,
-                            startedAt: remoteSess.started_at,
-                            endedAt: remoteSess.ended_at,
-                            deviceId: remoteSess.device_id,
-                            synced: true,
-                        }),
+                        s[STORES.READING_SESSIONS].put(
+                            withUnsyncedFlag({
+                                id: remoteSess.id,
+                                bookId: remoteSess.book_key,
+                                dateKey: remoteSess.date_key,
+                                durationSec: remoteSess.duration_sec,
+                                startedAt: remoteSess.started_at,
+                                endedAt: remoteSess.ended_at,
+                                deviceId: remoteSess.device_id,
+                                synced: true,
+                            }),
+                        ),
                     );
                 } else {
                     const mergedDuration = Math.max(cur.durationSec, remoteSess.duration_sec);
@@ -1307,39 +1967,33 @@ export async function applySyncDelta(
                     const mergedStartedAt = Math.min(cur.startedAt, remoteSess.started_at);
                     const stillNeedsUpload = cur.durationSec > remoteSess.duration_sec;
                     await reqToPromise(
-                        s[STORES.READING_SESSIONS].put({
-                            ...cur,
-                            durationSec: mergedDuration,
-                            startedAt: mergedStartedAt,
-                            endedAt: mergedEndedAt,
-                            synced: cur.synced && !stillNeedsUpload ? true : !stillNeedsUpload,
-                        }),
+                        s[STORES.READING_SESSIONS].put(
+                            withUnsyncedFlag({
+                                ...cur,
+                                durationSec: mergedDuration,
+                                startedAt: mergedStartedAt,
+                                endedAt: mergedEndedAt,
+                                synced: cur.synced && !stillNeedsUpload ? true : !stillNeedsUpload,
+                            }),
+                        ),
                     );
                 }
             }
 
             if (deltas.preferences) {
-                const prefRow = (await reqToPromise(
+                const prefRow = await reqToPromise<KvEntry<ReaderPreferences> | undefined>(
                     s[STORES.KV_SETTINGS].get('reader_preferences'),
-                )) as KvEntry<ReaderPreferences> | undefined;
+                );
                 const localUpdatedAt = prefRow?.value?.updatedAt ?? 0;
                 if (deltas.preferences.updated_at > localUpdatedAt) {
-                    const incoming = deltas.preferences.preferences;
-                    const localBg = prefRow?.value?.backgroundImage;
-                    const incomingBg = incoming?.backgroundImage;
-                    const preservedBg =
-                        incomingBg &&
-                        !incomingBg.dataUrl &&
-                        incomingBg.enabled !== false &&
-                        localBg?.dataUrl
-                            ? { ...incomingBg, dataUrl: localBg.dataUrl }
-                            : incomingBg;
+                    // Wallpaper, including its local asset reference, belongs to this device.
                     await reqToPromise(
                         s[STORES.KV_SETTINGS].put({
                             key: 'reader_preferences',
                             value: mergeReaderPreferences({
-                                ...incoming,
-                                ...(preservedBg ? { backgroundImage: preservedBg } : {}),
+                                ...prefRow?.value,
+                                ...deltas.preferences.preferences,
+                                backgroundImage: prefRow?.value?.backgroundImage,
                                 updatedAt: deltas.preferences.updated_at,
                             }),
                         }),
@@ -1363,14 +2017,29 @@ export async function applySyncDelta(
 }
 
 export async function countPendingSyncItems(): Promise<number> {
-    const batch = await collectDirtySyncBatch();
-    return (
-        batch.dirtyKeys.collectionIds.length +
-        batch.dirtyKeys.bookStateIds.length +
-        batch.dirtyKeys.progressIds.length +
-        batch.dirtyKeys.annotationIds.length +
-        batch.dirtyKeys.sessionIds.length +
-        (batch.dirtyKeys.preferencesDirty ? 1 : 0)
+    return runTx(
+        [
+            STORES.COLLECTIONS,
+            STORES.BOOK_META,
+            STORES.READING_PROGRESS,
+            STORES.ANNOTATIONS,
+            STORES.READING_SESSIONS,
+            STORES.KV_SETTINGS,
+        ],
+        'readonly',
+        async s => {
+            const [cols, metas, prog, anns, sess, prefDirtyRow] = await Promise.all([
+                reqToPromise<number>(s[STORES.COLLECTIONS].index('by_dirtyFlag').count(1)),
+                reqToPromise<number>(s[STORES.BOOK_META].index('by_stateDirtyFlag').count(1)),
+                reqToPromise<number>(s[STORES.READING_PROGRESS].index('by_dirtyFlag').count(1)),
+                reqToPromise<number>(s[STORES.ANNOTATIONS].index('by_dirtyFlag').count(1)),
+                reqToPromise<number>(s[STORES.READING_SESSIONS].index('by_unsyncedFlag').count(1)),
+                reqToPromise<KvEntry<boolean> | undefined>(
+                    s[STORES.KV_SETTINGS].get('preferences_dirty'),
+                ),
+            ]);
+            return cols + metas + prog + anns + sess + (prefDirtyRow?.value ? 1 : 0);
+        },
     );
 }
 

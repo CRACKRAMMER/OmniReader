@@ -48,7 +48,7 @@ export function searchBookChapters(
                 const excerpt = formatDisplay(rawExcerpt);
                 const pct = Math.min(
                     1,
-                    (ch.chapterIndex + i / totalBlocks) / totalChapters,
+                    (ch.chapterIndex + (i + idx / Math.max(1, block.text.length)) / totalBlocks) / totalChapters,
                 );
                 hits.push({
                     id: `hit-${ch.chapterIndex}-${block.blockIndex}-${idx}-${hits.length}`,

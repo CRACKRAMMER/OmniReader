@@ -1,8 +1,8 @@
 import { Button as IconButton, Card, Input, Segmented, Textarea } from '@crackrammer/prism-design-react';
-import { lazy, Suspense, useMemo, useState } from 'react';
-import { useI18n } from '../../i18n/index.ts';
-import { useStore } from '../../stores/createStore.ts';
-import { computeUnifiedBooks, libraryStore } from '../../stores/libraryStore.ts';
+import { lazy, Suspense, useDeferredValue, useEffect, useMemo, useState } from 'react';
+import { useI18n, type I18nKey } from '../../i18n/index.ts';
+import { createStore, useStore } from '../../stores/createStore.ts';
+import { computeUnifiedBooks, libraryStore, setNotesFilters } from '../../stores/libraryStore.ts';
 import {
     formatNotesAsJson,
     formatNotesAsMarkdown,
@@ -10,8 +10,10 @@ import {
     openBookInReader,
     readerStore,
     removeAnnotationEntry,
+    restoreAnnotationEntry,
     updateAnnotationEntry,
 } from '../../stores/readerStore.ts';
+import { syncStore } from '../../stores/syncStore.ts';
 import { pushToast } from '../../stores/toastStore.ts';
 import type { AnnotationRecord, HighlightColor } from '../../types/index.ts';
 import { exportTextFile } from '../../utils/fileExport.ts';
@@ -24,12 +26,27 @@ import { Select } from '../ui/Select.tsx';
 
 const NotesPreview = lazy(() => import('./NotesPreview.tsx'));
 
-const COLORS: Array<{ key: HighlightColor; css: string }> = [
-    { key: 'amber', css: 'var(--hl-amber-solid)' },
-    { key: 'sage', css: 'var(--hl-sage-solid)' },
-    { key: 'rose', css: 'var(--hl-rose-solid)' },
-    { key: 'sky', css: 'var(--hl-sky-solid)' },
+const COLORS: Array<{ key: HighlightColor; css: string; labelKey: I18nKey }> = [
+    { key: 'amber', css: 'var(--hl-amber-solid)', labelKey: 'reader.colorAmber' },
+    { key: 'sage', css: 'var(--hl-sage-solid)', labelKey: 'reader.colorSage' },
+    { key: 'rose', css: 'var(--hl-rose-solid)', labelKey: 'reader.colorRose' },
+    { key: 'sky', css: 'var(--hl-sky-solid)', labelKey: 'reader.colorSky' },
 ];
+
+// A jump to the book unmounts the hub. Keep unsaved text in this tab only.
+type NoteDraft = { text: string; saving: boolean };
+const noteEdits = createStore({ drafts: new Map<string, NoteDraft>() });
+
+function draftKey(scope: string, ann: AnnotationRecord) {
+    return JSON.stringify([scope, ann.bookId, ann.id]);
+}
+
+function setDraft(key: string, draft?: NoteDraft) {
+    const drafts = new Map(noteEdits.getState().drafts);
+    if (draft) drafts.set(key, draft);
+    else drafts.delete(key);
+    noteEdits.setState({ drafts });
+}
 
 export function NotesHubView() {
     const { t } = useI18n();
@@ -37,12 +54,13 @@ export function NotesHubView() {
     const lib = useStore(libraryStore);
 
     const [preview, setPreview] = useState<string | null>(null);
-    const [query, setQuery] = useState('');
-    const [bookFilter, setBookFilter] = useState<string>('all');
-    const [kindFilter, setKindFilter] = useState<'all' | 'bookmark' | 'highlight'>('all');
-    const [colorFilter, setColorFilter] = useState<HighlightColor | 'all'>('all');
-    const [editingId, setEditingId] = useState<string | null>(null);
-    const [draftNote, setDraftNote] = useState('');
+    const { query, bookFilter, kindFilter, colorFilter } = lib.notesFilters;
+    const deferredQuery = useDeferredValue(query);
+    const [visibleLimit, setVisibleLimit] = useState(60);
+    const { drafts } = useStore(noteEdits);
+    const scope = useStore(syncStore, s =>
+        s.sources.find(source => source.id === s.activeSyncSourceId)?.connectionId ?? s.activeSyncSourceId ?? '',
+    );
     const [deleteTarget, setDeleteTarget] = useState<AnnotationRecord | null>(null);
 
     const unifiedBooks = useMemo(() => computeUnifiedBooks(lib), [lib]);
@@ -57,6 +75,12 @@ export function NotesHubView() {
         return Array.from(set);
     }, [allAnnotations]);
 
+    useEffect(() => {
+        if (lib.initialized && bookFilter !== 'all' && !annotatedBookIds.includes(bookFilter)) {
+            setNotesFilters({ bookFilter: 'all' });
+        }
+    }, [annotatedBookIds, bookFilter, lib.initialized]);
+
     const counts = useMemo(() => {
         let bookmark = 0;
         let highlight = 0;
@@ -69,7 +93,7 @@ export function NotesHubView() {
     }, [allAnnotations, bookFilter]);
 
     const filtered = useMemo(() => {
-        const q = query.trim().toLowerCase();
+        const q = deferredQuery.trim().toLowerCase();
         return allAnnotations.filter(ann => {
             if (bookFilter !== 'all' && ann.bookId !== bookFilter) return false;
             if (kindFilter !== 'all' && ann.kind !== kindFilter) return false;
@@ -84,22 +108,46 @@ export function NotesHubView() {
             }
             return true;
         });
-    }, [allAnnotations, bookFilter, kindFilter, colorFilter, query, booksById]);
+    }, [allAnnotations, bookFilter, kindFilter, colorFilter, deferredQuery, booksById]);
 
-    const startEditing = (ann: AnnotationRecord) => {
-        setEditingId(ann.id);
-        setDraftNote(ann.note);
-    };
+    const visibleNotes = useMemo(
+        () => filtered.slice(0, visibleLimit),
+        [filtered, visibleLimit],
+    );
+
+    useEffect(() => {
+        const current = noteEdits.getState().drafts;
+        if (!current.size || !lib.initialized) return;
+        const live = new Set(allAnnotations.map(ann => draftKey(scope, ann)));
+        const remaining = new Map([...current].filter(([key]) => live.has(key)));
+        if (remaining.size !== current.size) noteEdits.setState({ drafts: remaining });
+    }, [allAnnotations, scope, lib.initialized]);
 
     const saveNote = async (ann: AnnotationRecord) => {
-        await updateAnnotationEntry(ann.id, { note: draftNote });
-        setEditingId(null);
+        const key = draftKey(scope, ann);
+        const draft = noteEdits.getState().drafts.get(key);
+        if (!draft || draft.saving) return;
+        const pending = { ...draft, saving: true };
+        setDraft(key, pending);
+        try {
+            await updateAnnotationEntry(ann.id, { note: draft.text });
+            if (noteEdits.getState().drafts.get(key) === pending) setDraft(key);
+        } catch (err) {
+            if (noteEdits.getState().drafts.get(key) === pending) setDraft(key, draft);
+            pushToast(err instanceof Error ? err.message : 'Save failed', 'error');
+        }
     };
 
     const handleJump = async (ann: AnnotationRecord) => {
+        if (!booksById.has(ann.bookId)) return;
         const opened = await openBookInReader(ann.bookId);
         if (opened) {
-            navigateReaderTo(ann.locator, { recordHistory: false, immediate: true });
+            navigateReaderTo(ann.locator, {
+                recordHistory: true,
+                immediate: false,
+                explicitBlock: true,
+                preserveProgress: true,
+            });
         }
     };
 
@@ -108,6 +156,10 @@ export function NotesHubView() {
             const outcome = await exportTextFile(filename, content, mime);
             if (outcome === 'copied') {
                 pushToast(t('common.copied'), 'success');
+            } else if (outcome === 'saved') {
+                pushToast(t('common.exported'), 'success');
+            } else if (outcome === 'shared') {
+                pushToast(t('common.shared'), 'success');
             }
         } catch (err) {
             pushToast(err instanceof Error ? err.message : 'Export failed', 'error');
@@ -181,8 +233,10 @@ export function NotesHubView() {
                     aria-label={t('notes.title')}
                     value={kindFilter}
                     onChange={next => {
-                        setKindFilter(next);
-                        if (next === 'bookmark') setColorFilter('all');
+                        setNotesFilters({
+                            kindFilter: next,
+                            ...(next === 'bookmark' ? { colorFilter: 'all' } : {}),
+                        });
                     }}
                     className="w-full sm:w-auto"
                     options={[
@@ -209,17 +263,17 @@ export function NotesHubView() {
                         type="search"
                         nativeAppearance
                         value={query}
-                        onChange={e => setQuery(e.target.value)}
+                        onChange={e => setNotesFilters({ query: e.target.value })}
                         placeholder={t('notes.searchPlaceholder')}
                         data-testid="notes-search-input"
-                        className="w-full h-9 pl-9 pr-3 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-sm text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                        className="w-full h-9 pl-9 pr-3 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-sm text-[var(--text-primary)] focus:border-[var(--accent)]"
                     />
                 </div>
 
                 <Select
                     value={bookFilter}
-                    onChange={val => setBookFilter(val)}
-                    ariaLabel="Filter by book"
+                    onChange={val => setNotesFilters({ bookFilter: val })}
+                    ariaLabel={t('notes.filterByBook')}
                     testId="notes-book-filter"
                     size="sm"
                     className="min-w-[120px] max-w-full"
@@ -227,7 +281,7 @@ export function NotesHubView() {
                         { value: 'all', label: t('common.all') },
                         ...annotatedBookIds.map(bid => ({
                             value: bid,
-                            label: booksById.get(bid)?.title ?? bid,
+                            label: booksById.get(bid)?.title ?? t('common.deletedBook'),
                         })),
                     ]}
                 />
@@ -236,7 +290,7 @@ export function NotesHubView() {
                     <div className="flex flex-wrap items-center gap-1.5 pl-1">
                         <button
                             type="button"
-                            onClick={() => setColorFilter('all')}
+                            onClick={() => setNotesFilters({ colorFilter: 'all' })}
                             className={`px-2 py-1 rounded-md text-xs cursor-pointer ${
                                 colorFilter === 'all'
                                     ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
@@ -250,9 +304,11 @@ export function NotesHubView() {
                                 key={c.key}
                                 type="button"
                                 onClick={() =>
-                                    setColorFilter(prev => (prev === c.key ? 'all' : c.key))
+                                    setNotesFilters({
+                                        colorFilter: colorFilter === c.key ? 'all' : c.key,
+                                    })
                                 }
-                                aria-label={c.key}
+                                aria-label={t(c.labelKey)}
                                 className={`w-5 h-5 rounded-full cursor-pointer transition-transform ${
                                     colorFilter === c.key
                                         ? 'ring-2 ring-[var(--text-primary)] scale-110'
@@ -271,11 +327,13 @@ export function NotesHubView() {
                 </div>
             ) : (
                 <div className="grid grid-cols-1 gap-3.5">
-                    {filtered.map(ann => {
+                    {visibleNotes.map(ann => {
                         const book = booksById.get(ann.bookId);
                         const stripeColor =
                             COLORS.find(c => c.key === ann.color)?.css ?? 'var(--accent)';
-                        const isEditing = editingId === ann.id;
+                        const key = draftKey(scope, ann);
+                        const draft = drafts.get(key);
+                        const isSaving = draft?.saving;
                         const isBookmark = ann.kind === 'bookmark';
 
                         return (
@@ -283,6 +341,10 @@ export function NotesHubView() {
                                 key={ann.id}
                                 data-testid={`note-card-${ann.id}`}
                                 data-annotation-kind={ann.kind}
+                                style={{
+                                    contentVisibility: 'auto',
+                                    containIntrinsicSize: 'auto 180px',
+                                }}
                                 className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] p-4 shadow-[var(--shadow-card)] flex flex-col gap-2.5 relative overflow-hidden"
                             >
                                 <div
@@ -300,8 +362,9 @@ export function NotesHubView() {
                                             />
                                         ) : null}
                                         <span className="text-xs font-semibold text-[var(--text-primary)] truncate max-w-full">
-                                            {book?.title ?? ann.bookId}
+                                            {book ? book.title : t('common.deletedBook')}
                                         </span>
+                                        {!book ? <Badge>{t('common.deletedBook')}</Badge> : null}
                                         {isBookmark ? (
                                             <Badge tone="accent">{t('notes.bookmarkLabel')}</Badge>
                                         ) : null}
@@ -320,7 +383,7 @@ export function NotesHubView() {
                                                     <button
                                                         key={c.key}
                                                         type="button"
-                                                        aria-label={`Color ${c.key}`}
+                                                        aria-label={t(c.labelKey)}
                                                         onClick={() =>
                                                             void updateAnnotationEntry(ann.id, {
                                                                 color: c.key,
@@ -340,6 +403,7 @@ export function NotesHubView() {
                                         <Button
                                             size="sm"
                                             variant="ghost"
+                                            disabled={!book}
                                             onClick={() => void handleJump(ann)}
                                             data-testid={`note-jump-${ann.id}`}
                                         >
@@ -348,7 +412,7 @@ export function NotesHubView() {
                                         <Button
                                             size="sm"
                                             variant="ghost"
-                                            onClick={() => startEditing(ann)}
+                                            onClick={() => { if (!draft) setDraft(key, { text: ann.note, saving: false }); }}
                                             data-testid={`note-edit-${ann.id}`}
                                         >
                                             {t('common.edit')}
@@ -375,12 +439,13 @@ export function NotesHubView() {
                                     </blockquote>
                                 ) : null}
 
-                                {isEditing ? (
+                                {draft ? (
                                     <div className="pl-2 flex flex-col gap-2">
                                         <Textarea
                                             rows={3}
-                                            value={draftNote}
-                                            onChange={e => setDraftNote(e.target.value)}
+                                            disabled={isSaving}
+                                            value={draft.text}
+                                            onChange={e => setDraft(key, { text: e.target.value, saving: false })}
                                             placeholder={
                                                 isBookmark
                                                     ? t('notes.bookmarkNotePlaceholder')
@@ -393,13 +458,15 @@ export function NotesHubView() {
                                             <Button
                                                 size="sm"
                                                 variant="secondary"
-                                                onClick={() => setEditingId(null)}
+                                                disabled={isSaving}
+                                                onClick={() => setDraft(key)}
                                             >
                                                 {t('common.cancel')}
                                             </Button>
                                             <Button
                                                 size="sm"
                                                 variant="primary"
+                                                disabled={isSaving}
                                                 onClick={() => void saveNote(ann)}
                                                 data-testid={`note-save-${ann.id}`}
                                             >
@@ -417,6 +484,19 @@ export function NotesHubView() {
                     })}
                 </div>
             )}
+
+            {filtered.length > visibleLimit ? (
+                <div className="flex justify-center pt-1">
+                    <Button
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => setVisibleLimit(n => n + 60)}
+                        data-testid="notes-load-more"
+                    >
+                        {t('common.loadMore')} ({visibleLimit} / {filtered.length})
+                    </Button>
+                </div>
+            ) : null}
 
             <Modal
                 open={preview !== null}
@@ -453,8 +533,15 @@ export function NotesHubView() {
                 onCancel={() => setDeleteTarget(null)}
                 onConfirm={async () => {
                     if (deleteTarget) {
-                        await removeAnnotationEntry(deleteTarget.id);
+                        const deleted = await removeAnnotationEntry(deleteTarget.id);
                         setDeleteTarget(null);
+                        if (!deleted) return;
+                        setDraft(draftKey(scope, deleted));
+                        const message = deleted.kind === 'bookmark' ? t('reader.bookmarkRemoved') : t('reader.highlightDeleted');
+                        pushToast(message, 'info', 5200, {
+                            label: t('common.undo'),
+                            onClick: () => restoreAnnotationEntry(deleted),
+                        });
                     }
                 }}
             />

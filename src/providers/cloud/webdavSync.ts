@@ -65,19 +65,14 @@ export function parseWebDavPropfindXml(xml: string): WebDavEntry[] {
 
 export function sanitizeSnapshotForCloud(snapshot: LocalBackupSnapshot): LocalBackupSnapshot {
     const bg = snapshot.preferences.backgroundImage;
-    if (bg?.dataUrl && bg.dataUrl.length > 4096) {
-        return {
-            ...snapshot,
-            preferences: {
-                ...snapshot.preferences,
-                backgroundImage: {
-                    ...bg,
-                    dataUrl: '',
-                },
-            },
-        };
-    }
-    return snapshot;
+    if (!bg) return snapshot;
+    return {
+        ...snapshot,
+        preferences: {
+            ...snapshot.preferences,
+            backgroundImage: { enabled: false, dataUrl: '', blurPx: bg.blurPx, opacity: bg.opacity },
+        },
+    };
 }
 
 async function ensureWebDavCollection(
@@ -166,6 +161,7 @@ export async function syncWithWebDav(params: {
     config: WebDavSyncConfig;
     password: string;
     fetchImpl?: typeof fetch;
+    assertConnected?: () => Promise<void>;
     stateHooks?: {
         exportSnapshot: () => Promise<LocalBackupSnapshot>;
         importSnapshot: (raw: unknown) => Promise<{
@@ -179,7 +175,8 @@ export async function syncWithWebDav(params: {
     const baseUrl = normalizeWebDavFolderUrl(params.config.url);
     const authHeader = buildBasicAuthHeader(params.config.username, params.password);
     const exportSnap = params.stateHooks?.exportSnapshot ?? exportLocalBackupSnapshot;
-    const importSnap = params.stateHooks?.importSnapshot ?? importLocalBackupSnapshot;
+    const importSnap = params.stateHooks?.importSnapshot ??
+        ((raw: unknown) => importLocalBackupSnapshot(raw, { source: 'cloud' }));
 
     await ensureWebDavCollection(baseUrl, authHeader, params.fetchImpl);
 
@@ -199,6 +196,7 @@ export async function syncWithWebDav(params: {
     if (getStateRes.ok && getStateRes.bytes.byteLength > 0) {
         try {
             const parsed: unknown = JSON.parse(getStateRes.text());
+            await params.assertConnected?.();
             const merged = await importSnap(parsed);
             collectionsMerged = merged.collectionsMerged;
             progressMerged = merged.progressMerged;
@@ -215,12 +213,14 @@ export async function syncWithWebDav(params: {
 
     const writeJson = async (url: string, original: typeof getStateRes, text: string) => {
         const reload = () => readJson(url);
+        const conditions = await snapshotWriteHeaders(original, reload);
+        await params.assertConnected?.();
         const result = await cloudHttpRequest({
             url,
             method: 'PUT',
             headers: {
                 Authorization: authHeader,
-                ...await snapshotWriteHeaders(original, reload),
+                ...conditions,
                 'Content-Type': 'application/json; charset=utf-8',
             },
             body: text,
@@ -235,6 +235,7 @@ export async function syncWithWebDav(params: {
     let downloadedBooks = 0;
 
     if (params.config.syncBookFiles) {
+        await params.assertConnected?.();
         const booksDirUrl = `${baseUrl}books/`;
         await ensureWebDavCollection(booksDirUrl, authHeader, params.fetchImpl);
 
@@ -246,6 +247,7 @@ export async function syncWithWebDav(params: {
         ({ uploadedBooks, downloadedBooks } = await syncCloudBookFiles({
             indexText: idxRes.ok ? idxRes.text() : null,
             async upload(remoteName, original) {
+                await params.assertConnected?.();
                 const result = await cloudHttpRequest({
                     url: booksDirUrl + encodeURIComponent(remoteName),
                     method: 'PUT',
@@ -259,6 +261,7 @@ export async function syncWithWebDav(params: {
                 if (!result.ok) throw new Error(`WebDAV book upload failed (HTTP ${result.status})`);
             },
             async download(entry) {
+                await params.assertConnected?.();
                 const result = await cloudHttpRequest({
                     url: booksDirUrl + encodeURIComponent(entry.remoteName),
                     method: 'GET',
@@ -266,6 +269,7 @@ export async function syncWithWebDav(params: {
                     timeoutMs: 120_000,
                 }, params.fetchImpl);
                 if (!result.ok) throw new Error(`WebDAV book download failed (HTTP ${result.status})`);
+                await params.assertConnected?.();
                 return result.bytes;
             },
             writeIndex: text => writeJson(indexUrl, idxRes, text),

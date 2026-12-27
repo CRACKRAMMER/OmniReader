@@ -1672,6 +1672,7 @@ async function run() {
         const selfMinted = (await page.getByTestId('self-token-minted-value').textContent()).trim();
         assert.ok(selfMinted.startsWith('ov2_'), `Expected self-minted ov2_ token, got ${selfMinted}`);
         await page.getByTestId('self-token-revoke-sess_mock_1').click();
+        await page.getByTestId('confirm-dialog-submit').click();
         await page.getByTestId('self-token-row-sess_mock_1').waitFor({ state: 'detached' });
         await manageTokBtn.click();
 

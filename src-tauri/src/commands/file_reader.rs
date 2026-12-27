@@ -51,15 +51,16 @@ pub(crate) fn write_validated_export_file(
         .ok_or_else(|| ACCESS_DENIED_MSG.to_string())?;
     let canonical_parent = fs::canonicalize(parent).map_err(|_| ACCESS_DENIED_MSG.to_string())?;
     let resolved_target = canonical_parent.join(file_name);
-    if !scope_allowed(&resolved_target) && !scope_allowed(raw_path) {
+    if !scope_allowed(&resolved_target) {
         return Err(ACCESS_DENIED_MSG.into());
     }
-    if let Ok(meta) = fs::symlink_metadata(&resolved_target) {
-        if meta.file_type().is_symlink() || meta.is_dir() {
-            return Err(ACCESS_DENIED_MSG.into());
+    super::atomic_write_private(&resolved_target, content).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::PermissionDenied {
+            ACCESS_DENIED_MSG.into()
+        } else {
+            format!("Failed to write export file: {err}")
         }
-    }
-    fs::write(&resolved_target, content).map_err(|e| format!("Failed to write export file: {e}"))
+    })
 }
 
 pub(crate) fn open_validated_book_file(
@@ -100,44 +101,57 @@ pub(crate) fn read_bounded_from_file(
 ) -> Result<Vec<u8>, String> {
     file.seek(SeekFrom::Start(offset))
         .map_err(|e| format!("Failed to seek: {e}"))?;
-    let mut bytes = Vec::new();
-    file.take(length.min(MAX_CHUNK_BYTES))
+    let to_read = length.min(MAX_CHUNK_BYTES);
+    let mut bytes = Vec::with_capacity(to_read as usize);
+    file.take(to_read)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("Failed to read: {e}"))?;
     Ok(bytes)
 }
 
 #[tauri::command]
-pub fn get_file_size(app: tauri::AppHandle, path: String) -> Result<u64, String> {
-    let file = open_scoped_book_file(&app, &path)?;
-    let metadata = file
-        .metadata()
-        .map_err(|e| format!("Failed to read metadata: {e}"))?;
-    Ok(metadata.len())
+pub async fn get_file_size(app: tauri::AppHandle, path: String) -> Result<u64, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let file = open_scoped_book_file(&app, &path)?;
+        let metadata = file
+            .metadata()
+            .map_err(|e| format!("Failed to read metadata: {e}"))?;
+        Ok(metadata.len())
+    })
+    .await
+    .map_err(|e| format!("File size worker failed: {e}"))?
 }
 
 /// Read bounded raw binary chunks over IPC (`ArrayBuffer` in WebView) for user-selected book files.
 #[tauri::command]
-pub fn read_file_bytes(
+pub async fn read_file_bytes(
     app: tauri::AppHandle,
     path: String,
     offset: u64,
     length: u64,
 ) -> Result<tauri::ipc::Response, String> {
-    let mut file = open_scoped_book_file(&app, &path)?;
-    let bytes = read_bounded_from_file(&mut file, offset, length)?;
+    let bytes = tauri::async_runtime::spawn_blocking(move || {
+        let mut file = open_scoped_book_file(&app, &path)?;
+        read_bounded_from_file(&mut file, offset, length)
+    })
+    .await
+    .map_err(|e| format!("File read worker failed: {e}"))??;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
 /// Write UTF-8 backup or notes export data to a file path explicitly chosen via the native save dialog.
 #[tauri::command]
-pub fn save_export_file(
+pub async fn save_export_file(
     app: tauri::AppHandle,
     path: String,
     content: String,
 ) -> Result<(), String> {
-    let scope = app.fs_scope();
-    write_validated_export_file(&path, content.as_bytes(), |p| scope.is_allowed(p))
+    tauri::async_runtime::spawn_blocking(move || {
+        let scope = app.fs_scope();
+        write_validated_export_file(&path, content.as_bytes(), |p| scope.is_allowed(p))
+    })
+    .await
+    .map_err(|e| format!("Export worker failed: {e}"))?
 }
 
 #[cfg(test)]
@@ -202,5 +216,21 @@ mod tests {
 
         write_validated_export_file(target.to_str().unwrap(), br#"{"ok":true}"#, |_| true).unwrap();
         assert_eq!(fs::read_to_string(&target).unwrap(), r#"{"ok":true}"#);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_rejects_ancestor_symlink_scope_escape() {
+        let allowed_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let link_subdir = allowed_dir.path().join("linked");
+        std::os::unix::fs::symlink(outside_dir.path(), &link_subdir).unwrap();
+        let escaped_target = link_subdir.join("leak.json");
+        let allowed_root = fs::canonicalize(allowed_dir.path()).unwrap();
+        let res = write_validated_export_file(escaped_target.to_str().unwrap(), b"{}", |p| {
+            p.starts_with(&allowed_root)
+        });
+        assert_eq!(res.unwrap_err(), ACCESS_DENIED_MSG);
+        assert!(!outside_dir.path().join("leak.json").exists());
     }
 }

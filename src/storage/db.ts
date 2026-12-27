@@ -1,8 +1,9 @@
-const DB_NAME = 'omnireader_v2';
-const DB_VERSION = 1;
+export const DB_NAME = 'omnireader_v2';
+export const DB_VERSION = 2;
 
 export const STORES = {
     BOOK_META: 'book_meta',
+    BOOK_COVERS: 'book_covers',
     BOOK_PAYLOADS: 'book_payloads',
     BOOK_RESOURCES: 'book_resources',
     READING_PROGRESS: 'reading_progress',
@@ -10,6 +11,7 @@ export const STORES = {
     COLLECTIONS: 'collections',
     READING_SESSIONS: 'reading_sessions',
     KV_SETTINGS: 'kv_settings',
+    ASSETS: 'assets',
 } as const;
 
 let dbPromise: Promise<IDBDatabase> | null = null;
@@ -26,42 +28,136 @@ function requireIndexedDb(): IDBFactory {
     return globalThis.indexedDB;
 }
 
+function ensureIndex(
+    store: IDBObjectStore,
+    name: string,
+    keyPath: string | string[],
+    options?: IDBIndexParameters,
+): void {
+    if (!store.indexNames.contains(name)) {
+        store.createIndex(name, keyPath, options);
+    }
+}
+
 export function openV2Database(): Promise<IDBDatabase> {
     if (dbPromise) return dbPromise;
     dbPromise = new Promise((resolve, reject) => {
         const request = requireIndexedDb().open(DB_NAME, DB_VERSION);
-        request.onupgradeneeded = () => {
+        request.onupgradeneeded = event => {
             const db = request.result;
-            if (!db.objectStoreNames.contains(STORES.BOOK_META)) {
-                const store = db.createObjectStore(STORES.BOOK_META, { keyPath: 'id' });
-                store.createIndex('by_lastOpenedAt', 'lastOpenedAt', { unique: false });
-            }
+            const tx = request.transaction!;
+            const oldVersion = event.oldVersion;
+
+            const bookMetaStore = !db.objectStoreNames.contains(STORES.BOOK_META)
+                ? db.createObjectStore(STORES.BOOK_META, { keyPath: 'id' })
+                : tx.objectStore(STORES.BOOK_META);
+            ensureIndex(bookMetaStore, 'by_lastOpenedAt', 'lastOpenedAt', { unique: false });
+            ensureIndex(bookMetaStore, 'by_stateDirtyFlag', 'stateDirtyFlag', { unique: false });
+
+            const bookCoversStore = !db.objectStoreNames.contains(STORES.BOOK_COVERS)
+                ? db.createObjectStore(STORES.BOOK_COVERS, { keyPath: 'bookId' })
+                : tx.objectStore(STORES.BOOK_COVERS);
+
             if (!db.objectStoreNames.contains(STORES.BOOK_PAYLOADS)) {
                 db.createObjectStore(STORES.BOOK_PAYLOADS, { keyPath: 'id' });
             }
+
             if (!db.objectStoreNames.contains(STORES.BOOK_RESOURCES)) {
                 const store = db.createObjectStore(STORES.BOOK_RESOURCES, {
                     keyPath: ['bookId', 'path'],
                 });
                 store.createIndex('by_book', 'bookId', { unique: false });
             }
-            if (!db.objectStoreNames.contains(STORES.READING_PROGRESS)) {
-                db.createObjectStore(STORES.READING_PROGRESS, { keyPath: 'bookId' });
-            }
-            if (!db.objectStoreNames.contains(STORES.ANNOTATIONS)) {
-                const store = db.createObjectStore(STORES.ANNOTATIONS, { keyPath: 'id' });
-                store.createIndex('by_book', 'bookId', { unique: false });
-            }
-            if (!db.objectStoreNames.contains(STORES.COLLECTIONS)) {
-                db.createObjectStore(STORES.COLLECTIONS, { keyPath: 'id' });
-            }
-            if (!db.objectStoreNames.contains(STORES.READING_SESSIONS)) {
-                const store = db.createObjectStore(STORES.READING_SESSIONS, { keyPath: 'id' });
-                store.createIndex('by_book', 'bookId', { unique: false });
-                store.createIndex('by_date', 'dateKey', { unique: false });
-            }
+
+            const progressStore = !db.objectStoreNames.contains(STORES.READING_PROGRESS)
+                ? db.createObjectStore(STORES.READING_PROGRESS, { keyPath: 'bookId' })
+                : tx.objectStore(STORES.READING_PROGRESS);
+            ensureIndex(progressStore, 'by_dirtyFlag', 'dirtyFlag', { unique: false });
+
+            const annStore = !db.objectStoreNames.contains(STORES.ANNOTATIONS)
+                ? db.createObjectStore(STORES.ANNOTATIONS, { keyPath: 'id' })
+                : tx.objectStore(STORES.ANNOTATIONS);
+            ensureIndex(annStore, 'by_book', 'bookId', { unique: false });
+            ensureIndex(annStore, 'by_dirtyFlag', 'dirtyFlag', { unique: false });
+
+            const colStore = !db.objectStoreNames.contains(STORES.COLLECTIONS)
+                ? db.createObjectStore(STORES.COLLECTIONS, { keyPath: 'id' })
+                : tx.objectStore(STORES.COLLECTIONS);
+            ensureIndex(colStore, 'by_dirtyFlag', 'dirtyFlag', { unique: false });
+
+            const sessStore = !db.objectStoreNames.contains(STORES.READING_SESSIONS)
+                ? db.createObjectStore(STORES.READING_SESSIONS, { keyPath: 'id' })
+                : tx.objectStore(STORES.READING_SESSIONS);
+            ensureIndex(sessStore, 'by_book', 'bookId', { unique: false });
+            ensureIndex(sessStore, 'by_date', 'dateKey', { unique: false });
+            ensureIndex(sessStore, 'by_unsyncedFlag', 'unsyncedFlag', { unique: false });
+
             if (!db.objectStoreNames.contains(STORES.KV_SETTINGS)) {
                 db.createObjectStore(STORES.KV_SETTINGS, { keyPath: 'key' });
+            }
+
+            if (!db.objectStoreNames.contains(STORES.ASSETS)) {
+                db.createObjectStore(STORES.ASSETS, { keyPath: 'id' });
+            }
+
+            // Lossless v1 -> v2 in-place migration:
+            // 1. Move inline `book_meta.coverBlob` into `book_covers` so cold start metadata stays small.
+            // 2. Backfill sparse numeric `dirtyFlag` / `stateDirtyFlag` / `unsyncedFlag` for O(1) index sync counts.
+            if (oldVersion > 0 && oldVersion < 2) {
+                const metaCursor = bookMetaStore.openCursor();
+                metaCursor.onsuccess = () => {
+                    const cursor = metaCursor.result;
+                    if (!cursor) return;
+                    const rec = cursor.value as Record<string, unknown>;
+                    let changed = false;
+                    if (rec.coverBlob instanceof Blob) {
+                        bookCoversStore.put({
+                            bookId: rec.id,
+                            blob: rec.coverBlob,
+                            updatedAt: typeof rec.updatedAt === 'number' ? rec.updatedAt : Date.now(),
+                        });
+                        delete rec.coverBlob;
+                        rec.hasLocalCover = true;
+                        changed = true;
+                    }
+                    if (rec.stateDirty === true && rec.stateDirtyFlag !== 1) {
+                        rec.stateDirtyFlag = 1;
+                        changed = true;
+                    }
+                    if (changed) {
+                        cursor.update(rec);
+                    }
+                    cursor.continue();
+                };
+
+                const backfillDirty = (store: IDBObjectStore) => {
+                    const c = store.openCursor();
+                    c.onsuccess = () => {
+                        const cursor = c.result;
+                        if (!cursor) return;
+                        const rec = cursor.value as Record<string, unknown>;
+                        if (rec.dirty === true && rec.dirtyFlag !== 1) {
+                            rec.dirtyFlag = 1;
+                            cursor.update(rec);
+                        }
+                        cursor.continue();
+                    };
+                };
+                backfillDirty(progressStore);
+                backfillDirty(annStore);
+                backfillDirty(colStore);
+
+                const sessCursor = sessStore.openCursor();
+                sessCursor.onsuccess = () => {
+                    const cursor = sessCursor.result;
+                    if (!cursor) return;
+                    const rec = cursor.value as Record<string, unknown>;
+                    if (!rec.synced && rec.unsyncedFlag !== 1) {
+                        rec.unsyncedFlag = 1;
+                        cursor.update(rec);
+                    }
+                    cursor.continue();
+                };
             }
         };
         request.onsuccess = () => {

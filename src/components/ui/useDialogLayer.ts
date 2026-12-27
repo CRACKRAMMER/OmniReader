@@ -5,11 +5,33 @@ import { useLayoutEffect, useRef } from 'react';
 // surface without changing the DOM parent of a drawer or its Select portal.
 const focusScopes: HTMLElement[] = [];
 
-function focusable(panel: HTMLElement): HTMLElement[] {
-    return Array.from(panel.querySelectorAll<HTMLElement>(
-        'button, input, textarea, select, a[href], [tabindex], [contenteditable="true"]',
-    )).filter(el => el.tabIndex >= 0 && !el.matches(':disabled') && !el.closest('[inert]') &&
-        el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden');
+const FOCUSABLE_SELECTOR =
+    'button, input, textarea, select, a[href], [tabindex], [contenteditable="true"]';
+
+function isElementFocusable(el: HTMLElement): boolean {
+    return (
+        el.tabIndex >= 0 &&
+        !el.matches(':disabled') &&
+        !el.closest('[inert]') &&
+        el.getClientRects().length > 0 &&
+        getComputedStyle(el).visibility !== 'hidden'
+    );
+}
+
+function findFirstFocusable(panel: HTMLElement): HTMLElement | null {
+    const candidates = panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
+    for (let i = 0; i < candidates.length; i++) {
+        if (isElementFocusable(candidates[i])) return candidates[i];
+    }
+    return null;
+}
+
+function findLastFocusable(panel: HTMLElement): HTMLElement | null {
+    const candidates = panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR);
+    for (let i = candidates.length - 1; i >= 0; i--) {
+        if (isElementFocusable(candidates[i])) return candidates[i];
+    }
+    return null;
 }
 
 export function useDialogLayer(open: boolean, onClose: () => void, trigger?: HTMLElement | null) {
@@ -21,23 +43,22 @@ export function useDialogLayer(open: boolean, onClose: () => void, trigger?: HTM
         const doc = el.ownerDocument;
         const previous = trigger ?? doc.activeElement;
         const top = () => focusScopes.at(-1) === el;
-        const focusFirst = () => (focusable(el)[0] ?? el).focus({ preventScroll: true });
+        const focusFirst = () => (findFirstFocusable(el) ?? el).focus({ preventScroll: true });
         focusScopes.push(el);
         if (!el.contains(doc.activeElement)) focusFirst();
 
         const onFocus = (event: FocusEvent) => {
             const target = event.target;
             if (!top() || !(target instanceof Element) || el.contains(target)) return;
-            if (target.closest('dialog[open], [role="listbox"]')) return;
+            if (target.closest('dialog[open], [role="listbox"], [data-select-sheet="true"]')) return;
             focusFirst();
         };
         const onTab = (event: KeyboardEvent) => {
             if (event.key !== 'Tab' || event.defaultPrevented || !top()) return;
             const active = doc.activeElement;
-            if (active?.closest('dialog[open]')) return;
-            const items = focusable(el);
-            const first = items[0] ?? el;
-            const last = items.at(-1) ?? el;
+            if (active?.closest('dialog[open], [data-select-sheet="true"]')) return;
+            const first = findFirstFocusable(el) ?? el;
+            const last = findLastFocusable(el) ?? el;
             if (!el.contains(active) || active === el || active === (event.shiftKey ? first : last)) {
                 event.preventDefault();
                 (event.shiftKey ? last : first).focus();

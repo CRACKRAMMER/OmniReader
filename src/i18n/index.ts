@@ -1,3 +1,4 @@
+import { useCallback, useMemo } from 'react';
 import { useStore } from '../stores/createStore.ts';
 import { readerStore, updateReaderPreferences } from '../stores/readerStore.ts';
 import type { Locale } from '../types/index.ts';
@@ -51,11 +52,20 @@ const dictionaries = {
         'common.restore': '恢复',
         'common.all': '全部',
         'common.loading': '加载中…',
+        'sync.itemLimit': '{count} 条记录不符合书源的大小或格式限制，仍保留在本机等待同步。请检查集合名称、笔记和阅读设置。',
+        'sync.collectionLimit': '可在本机保存。要同步到在线书源，名称需在 120 字节内，说明需在 1000 字节内。',
+        'sync.deviceLimit': '设备标识或名称不符合书源限制，请将设备名称缩短到 128 字节以内。',
         'sync.incomplete': '同步未完成，已保留进度。请重试以继续同步。',
         'common.none': '暂无',
         'common.back': '返回',
         'common.search': '搜索',
         'common.clear': '清除',
+        'common.loadMore': '加载更多',
+        'common.undo': '撤销',
+        'common.retry': '重试',
+        'common.exported': '已保存导出文件',
+        'common.shared': '已打开系统分享',
+        'common.deletedBook': '已删除书籍',
 
         'desk.heroLabel': '正在阅读',
         'desk.continue': '继续阅读',
@@ -65,7 +75,7 @@ const dictionaries = {
         'desk.recentNotes': '近期批注',
         'desk.todayReading': '今日阅读',
         'desk.streak': '连续阅读 {days} 天',
-        'desk.dropHint': '松开以导入并打开书籍',
+        'desk.dropHint': '松开以将书籍导入书架',
         'desk.noNotes': '在阅读时选中文本可添加四色高亮与批注，内容将自动保存至此。',
         'desk.completedPct': '已读 {pct}%',
 
@@ -550,6 +560,42 @@ const dictionaries = {
         'typo.marginRight': '右边距',
         'typo.indent': '首行缩进',
         'typo.customCss': '自定义作用域样式 CSS (.or-reader-scope)',
+        'typo.resetDefaults': '恢复默认阅读设置',
+        'typo.resetDefaultsDone': '已恢复默认阅读设置',
+        'reader.bookmarkRemoved': '已移除书签',
+        'reader.highlightDeleted': '已删除高亮',
+        'reader.selectionActions': '文本选区操作',
+        'reader.readingProgressLabel': '阅读进度',
+        'reader.colorAmber': '琥珀黄',
+        'reader.colorSage': '松烟绿',
+        'reader.colorRose': '绛玫红',
+        'reader.colorSky': '晴空蓝',
+        'reader.pdfFitWidth': '适配宽度',
+        'reader.pdfFitHeight': '适配高度',
+        'reader.pdfJumpPage': '输入页码跳转',
+        'reader.ttsMinimize': '收起朗读条',
+        'reader.ttsExpand': '展开朗读条',
+        'shelf.selectAll': '全选',
+        'shelf.clearSelection': '清空',
+        'shelf.markUnread': '标记未读',
+        'shelf.removeFromCollection': '移出书单',
+        'shelf.batchDeleteLocal': '删除本地书',
+        'shelf.batchDeleteConfirm': '将从本设备永久删除所选 {count} 本本地书籍记录与缓存（云端副本不受影响）。确定继续吗？',
+        'detail.unsavedConfirm': '当前修改尚未保存，确定放弃更改并关闭吗？',
+        'import.busy': '正在导入其他书籍，请完成后再试。',
+        'import.progress': '正在导入 ({done}/{total})…',
+        'import.duplicateNotice': '{count} 本书已存在，已自动保留进度并加入书架',
+        'settings.syncErrorBanner': '最近同步失败：{error}',
+        'settings.revokeSessionConfirm': '确定吊销设备「{device}」的访问令牌吗？该设备需重新授权。',
+        'settings.cloudDisconnectConfirm': '确定断开 {provider} 云同步吗？已保存在本地与云端的数据不会被删除。',
+        'settings.backupPreviewTitle': '确认导入本地备份',
+        'settings.backupPreviewSummary': '导出于 {time} · {collections} 个书单 · {progress} 条进度 · {annotations} 条批注 · {sessions} 条阅读记录',
+        'settings.backupModeMerge': '按时间合并（推荐）',
+        'settings.backupModeForce': '强制覆盖本地',
+        'settings.readingQuickTitle': '全局阅读排版与护眼',
+        'stats.days7': '近 7 天',
+        'stats.days14': '近 14 天',
+        'notes.filterByBook': '按书籍筛选',
     },
     en: {
         'app.brand': 'OmniReader',
@@ -599,11 +645,20 @@ const dictionaries = {
         'common.restore': 'Restore',
         'common.all': 'All',
         'common.loading': 'Loading…',
+        'sync.itemLimit': '{count} records exceed the size or format limits of this source and remain pending locally. Check collection names, notes and reading settings.',
+        'sync.collectionLimit': 'You can save this locally. To sync with a book source, keep the name within 120 bytes and the description within 1,000 bytes.',
+        'sync.deviceLimit': 'The source cannot accept this device ID or name. Shorten the device name to 128 bytes or less.',
         'sync.incomplete': 'Sync incomplete. Progress was saved. Retry to continue.',
         'common.none': 'None',
         'common.back': 'Back',
         'common.search': 'Search',
         'common.clear': 'Clear',
+        'common.loadMore': 'Load more',
+        'common.undo': 'Undo',
+        'common.retry': 'Retry',
+        'common.exported': 'Export saved',
+        'common.shared': 'Share sheet opened',
+        'common.deletedBook': 'Deleted book',
 
         'desk.heroLabel': 'Continue Reading',
         'desk.continue': 'Resume Book',
@@ -1098,6 +1153,42 @@ const dictionaries = {
         'typo.marginRight': 'Right',
         'typo.indent': 'First-line Indent',
         'typo.customCss': 'Scoped Custom CSS (.or-reader-scope)',
+        'typo.resetDefaults': 'Reset Reading Defaults',
+        'typo.resetDefaultsDone': 'Reading defaults restored',
+        'reader.bookmarkRemoved': 'Bookmark removed',
+        'reader.highlightDeleted': 'Highlight deleted',
+        'reader.selectionActions': 'Selection actions',
+        'reader.readingProgressLabel': 'Reading progress',
+        'reader.colorAmber': 'Amber',
+        'reader.colorSage': 'Sage',
+        'reader.colorRose': 'Rose',
+        'reader.colorSky': 'Sky',
+        'reader.pdfFitWidth': 'Fit Width',
+        'reader.pdfFitHeight': 'Fit Height',
+        'reader.pdfJumpPage': 'Jump to page',
+        'reader.ttsMinimize': 'Minimize TTS',
+        'reader.ttsExpand': 'Expand TTS',
+        'shelf.selectAll': 'Select All',
+        'shelf.clearSelection': 'Clear',
+        'shelf.markUnread': 'Mark Unread',
+        'shelf.removeFromCollection': 'Remove from Collection',
+        'shelf.batchDeleteLocal': 'Delete Local',
+        'shelf.batchDeleteConfirm': 'Permanently delete {count} selected local book record(s) and cache from this device? Remote copies remain untouched.',
+        'detail.unsavedConfirm': 'You have unsaved changes. Discard them and close?',
+        'import.busy': 'An import is in progress. Try again when it finishes.',
+        'import.progress': 'Importing ({done}/{total})…',
+        'import.duplicateNotice': '{count} book(s) already existed and were kept on your shelf',
+        'settings.syncErrorBanner': 'Last sync failed: {error}',
+        'settings.revokeSessionConfirm': 'Revoke access token for "{device}"? That device will need to sign in again.',
+        'settings.cloudDisconnectConfirm': 'Disconnect {provider} cloud sync? Existing local and remote data will not be deleted.',
+        'settings.backupPreviewTitle': 'Confirm Backup Import',
+        'settings.backupPreviewSummary': 'Exported {time} · {collections} collections · {progress} progress · {annotations} annotations · {sessions} sessions',
+        'settings.backupModeMerge': 'Merge by Timestamp (Recommended)',
+        'settings.backupModeForce': 'Force Restore (Overwrite Local)',
+        'settings.readingQuickTitle': 'Global Reading Layout & Eye-Care',
+        'stats.days7': '7 Days',
+        'stats.days14': '14 Days',
+        'notes.filterByBook': 'Filter by book',
     },
 } as const;
 
@@ -1119,12 +1210,13 @@ export function translate(
 }
 
 export function useI18n() {
-    const { preferences } = useStore(readerStore);
-    const locale = preferences.locale;
-    const t = (key: I18nKey, params?: Record<string, string | number>) =>
-        translate(locale, key, params);
-    const setLocale = (next: Locale) => {
+    const locale = useStore(readerStore, s => s.preferences.locale);
+    const t = useCallback(
+        (key: I18nKey, params?: Record<string, string | number>) => translate(locale, key, params),
+        [locale],
+    );
+    const setLocale = useCallback((next: Locale) => {
         void updateReaderPreferences({ locale: next });
-    };
-    return { locale, t, setLocale };
+    }, []);
+    return useMemo(() => ({ locale, t, setLocale }), [locale, t, setLocale]);
 }

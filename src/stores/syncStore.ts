@@ -1,3 +1,6 @@
+import { splitSyncChanges, validSyncDevice } from '../utils/syncBatches.ts';
+import { onDbReset } from '../storage/db.ts';
+import { validSyncPage } from '../utils/syncValidation.ts';
 import { translate } from '../i18n/index.ts';
 import type {
     AuthMeResponse,
@@ -10,11 +13,10 @@ import type {
     SourceCredentialEntry,
 } from '../types/index.ts';
 import {
-    deleteSourceCredential,
+    commitSourceChange,
     loadActiveSyncSourceId,
     loadAllSourceCredentials,
     loadBookSources,
-    saveActiveSyncSourceId,
     saveBookSources,
     saveSourceCredential,
 } from '../providers/auth/credentialStore.ts';
@@ -33,6 +35,7 @@ import { ProtocolApiError } from '../providers/types.ts';
 import {
     applySyncDelta,
     collectDirtySyncBatch,
+    syncKeysForPayload,
     countPendingSyncItems,
     EMPTY_DIRTY_KEYS,
     EMPTY_SENT_TIMESTAMPS,
@@ -41,6 +44,8 @@ import {
     getOrCreateDeviceId,
     getSyncCursor,
     setCatalogVersion,
+    assertSourceRevision,
+    loadSourceRevision,
     setKv,
 } from '../storage/repositories.ts';
 import { createStore } from './createStore.ts';
@@ -111,9 +116,30 @@ export const syncStore = createStore<SyncState>({
     lastError: null,
 });
 
+// Keep provider replacement, credential refresh and removal ordered, without
+// holding the queue open while authenticating or revoking a remote session.
+let sourceWrite = Promise.resolve();
+onDbReset(() => { providerRegistry.revision = null; });
+
+function withSourceWrite<T>(operation: () => Promise<T>, hydrate = false): Promise<T> {
+    const run = async () => {
+        if (!hydrate) await assertSourceRevision(providerRegistry.revision);
+        return operation();
+    };
+    const result = sourceWrite.then(async () => {
+        if (typeof navigator !== 'undefined' && navigator.locks) {
+            return await navigator.locks.request('omnireader-book-sources', run);
+        }
+        return run();
+    });
+    sourceWrite = result.then(() => {}, () => {});
+    return result;
+}
+
 let inFlightSync: Promise<void> | null = null;
 let rerunSyncRequested = false;
 let rerunRefreshCatalog = false;
+let manualRerun = false;
 let scheduledSyncTimer: ReturnType<typeof setTimeout> | null = null;
 let lifecycleStarted = false;
 
@@ -124,18 +150,29 @@ function generateSourceId(): string {
     return `src_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
+async function replaceSourceState(change: Omit<Parameters<typeof commitSourceChange>[0], 'expectedRevision' | 'nextRevision'>) {
+    const nextRevision = generateSourceId();
+    await commitSourceChange({ ...change, expectedRevision: providerRegistry.revision, nextRevision });
+    providerRegistry.revision = nextRevision;
+}
+
 function hasActiveSyncSource(): boolean {
     return Boolean(providerRegistry.getActiveSyncProvider());
 }
 
-function registerProviderForSource(
+function createSourceProvider(
     source: BookSourceConfig,
     credential: SourceCredentialEntry | null,
 ): OblpV1Provider {
     const provider = new OblpV1Provider(source, credential, {
         callbacks: {
+            assertCurrent: () => assertSourceRevision(providerRegistry.revision),
             onUnauthorized: sourceId => {
-                const updated = syncStore.getState().sources.map(s =>
+                // Ignore stale 401 notifications from a disposed/replaced provider.
+                if (providerRegistry.get(sourceId) !== provider) return;
+                const currentSources = syncStore.getState().sources;
+                if (!currentSources.some(s => s.id === sourceId)) return;
+                const updated = currentSources.map(s =>
                     s.id === sourceId
                         ? {
                               ...s,
@@ -146,25 +183,28 @@ function registerProviderForSource(
                 );
                 const updatedSource = updated.find(s => s.id === sourceId);
                 if (updatedSource) {
-                    providerRegistry.get(sourceId)?.updateConfig(updatedSource);
+                    provider.updateConfig(updatedSource);
                 }
                 syncStore.setState({
                     sources: updated,
                     syncing: false,
                     lastError: 'Session expired or revoked. Sign in again to reconnect.',
                 });
-                void saveBookSources(updated).catch(() => {});
+                void saveBookSources(updated, providerRegistry.revision).catch(() => {});
             },
-            onCredentialUpdated: async nextCred => {
+            onCredentialUpdated: nextCred => withSourceWrite(async () => {
+                // Never persist refreshed tokens for a deleted or replaced source.
+                if (providerRegistry.get(nextCred.source_id) !== provider) return;
                 const src = syncStore.getState().sources.find(s => s.id === nextCred.source_id);
+                if (!src) return;
                 await saveSourceCredential(nextCred, {
-                    persistWebSession: src?.persistWebSession ?? true,
+                    persistWebSession: src.persistWebSession ?? true,
                     setActiveSync: syncStore.getState().activeSyncSourceId === nextCred.source_id,
+                    expectedRevision: providerRegistry.revision,
                 });
-            },
+            }),
         },
     });
-    providerRegistry.register(provider);
     return provider;
 }
 
@@ -180,7 +220,7 @@ export function scheduleAutoSync(): void {
     if (scheduledSyncTimer) clearTimeout(scheduledSyncTimer);
     scheduledSyncTimer = setTimeout(() => {
         scheduledSyncTimer = null;
-        void syncNow().catch(() => {});
+        void syncNow({ automatic: true }).catch(() => {});
     }, 1500);
 }
 
@@ -192,6 +232,11 @@ registerSyncBridge(
 );
 
 export async function hydrateSyncStore(): Promise<void> {
+    return withSourceWrite(loadSyncStore, true);
+}
+
+async function loadSyncStore(): Promise<void> {
+    const revision = await loadSourceRevision();
     const [deviceId, savedDeviceName, savedAutoSync, savedSources, savedActiveSync, credBundle] =
         await Promise.all([
             getOrCreateDeviceId(),
@@ -202,6 +247,8 @@ export async function hydrateSyncStore(): Promise<void> {
             loadAllSourceCredentials(),
         ]);
 
+    await assertSourceRevision(revision);
+    providerRegistry.revision = revision;
     const deviceName = savedDeviceName || defaultDeviceName();
     setReaderDeviceNameCache(deviceName);
 
@@ -209,7 +256,10 @@ export async function hydrateSyncStore(): Promise<void> {
     const hydratedSources: BookSourceConfig[] = [];
 
     for (const src of savedSources) {
-        const cred = credBundle.credentials.get(src.id) ?? null;
+        const candidate = credBundle.credentials.get(src.id);
+        // A session-only credential can outlive its original connection in another tab.
+        const cred = candidate && (candidate.connection_id ?? null) === (src.connectionId ?? null)
+            ? candidate : null;
         const missingCred = src.authType !== 'none' && !cred?.access_token;
         const normalized: BookSourceConfig = {
             ...src,
@@ -217,7 +267,7 @@ export async function hydrateSyncStore(): Promise<void> {
         };
         hydratedSources.push(normalized);
         if (normalized.enabled) {
-            registerProviderForSource(normalized, cred);
+            providerRegistry.register(createSourceProvider(normalized, cred));
         }
     }
 
@@ -343,13 +393,15 @@ async function finalizeSourceConnection(params: {
         lastError: null,
     };
 
-    const provider = registerProviderForSource(tempConfig, params.credential);
+    // Validate the replacement in isolation. A failed login must leave the old session intact.
+    const previous = providerRegistry.get(params.sourceId);
+    const provider = createSourceProvider(tempConfig, params.credential);
     let me: AuthMeResponse | null = null;
     try {
         me = await provider.getAuthMe();
     } catch (err) {
         if (params.authType !== 'none') {
-            providerRegistry.unregister(params.sourceId);
+            provider.dispose();
             throw err;
         }
     }
@@ -361,7 +413,7 @@ async function finalizeSourceConnection(params: {
         if (params.authType === 'pairing_token') {
             await provider.revokeSession().catch(() => {});
         }
-        providerRegistry.unregister(params.sourceId);
+        provider.dispose();
         throw new Error(
             params.authScope === 'catalog'
                 ? 'This password belongs to Reading Sync, not Private Bookstore. Switch role to Reading Sync or enter the Private Bookstore password.'
@@ -376,13 +428,13 @@ async function finalizeSourceConnection(params: {
           : params.capabilities;
 
     if (params.expectedRole === 'catalog' && !grantedCapabilities.includes('catalog.read')) {
-        providerRegistry.unregister(params.sourceId);
+        provider.dispose();
         throw new Error(
             'This token only grants Reading Sync, not Bookstore access. Please add it under the Reading Sync tab.',
         );
     }
     if (params.expectedRole === 'sync' && !grantedCapabilities.includes('sync.state')) {
-        providerRegistry.unregister(params.sourceId);
+        provider.dispose();
         throw new Error(
             'This token only grants Bookstore access, not Reading Sync. Please add it under the Online Bookstore tab.',
         );
@@ -396,63 +448,80 @@ async function finalizeSourceConnection(params: {
             grantedCapabilities,
         });
 
+    const verifiedCredential = provider.getCredential();
     const finalConfig: BookSourceConfig = {
         ...tempConfig,
+        connectionId: generateSourceId(),
         authScope: resolvedAuthScope,
         grantedCapabilities,
         permissions: me?.permissions ?? [],
         user: me?.user,
         role: me?.role,
-        sessionId: me?.session_id ?? params.credential?.session_id ?? null,
+        sessionId: me?.session_id ?? verifiedCredential?.session_id ?? null,
         canIssueTokens: Boolean(me?.can_issue_tokens),
     };
 
-    const finalCredential: SourceCredentialEntry | null = params.credential
+    const finalCredential: SourceCredentialEntry | null = verifiedCredential
         ? {
-              ...params.credential,
-              session_id: finalConfig.sessionId ?? params.credential.session_id,
-              user_id: me?.user?.id ?? params.credential.user_id,
-              user_email: me?.user?.email ?? params.credential.user_email,
-              user_name: me?.user?.name ?? params.credential.user_name,
+              ...verifiedCredential,
+              connection_id: finalConfig.connectionId,
+              session_id: finalConfig.sessionId ?? verifiedCredential.session_id,
+              user_id: me?.user?.id ?? verifiedCredential.user_id,
+              user_email: me?.user?.email ?? verifiedCredential.user_email,
+              user_name: me?.user?.name ?? verifiedCredential.user_name,
           }
         : null;
 
-    provider.updateConfig(finalConfig);
-    provider.updateCredential(finalCredential);
+    const nextActiveSync = await withSourceWrite(async () => {
+        if (providerRegistry.get(params.sourceId) !== previous) {
+            provider.dispose();
+            throw new Error('Source changed while signing in. Please try again.');
+        }
+        const priorConfig = previous?.getConfig();
+        const identityChanged = priorConfig && (
+            normalizeUrlForDuplicateCheck(priorConfig.apiBaseUrl) !== normalizeUrlForDuplicateCheck(finalConfig.apiBaseUrl) ||
+            priorConfig.user?.id !== finalConfig.user?.id || priorConfig.authScope !== finalConfig.authScope
+        );
+        provider.updateConfig(finalConfig);
+        provider.updateCredential(finalCredential);
 
-    const prevSources = syncStore.getState().sources.filter(s => s.id !== finalConfig.id);
-    const nextSources = [...prevSources, finalConfig];
+        const prevSources = syncStore.getState().sources.filter(s => s.id !== finalConfig.id);
+        const nextSources = [...prevSources, finalConfig];
 
-    let nextActiveSync = syncStore.getState().activeSyncSourceId;
-    const canSync = finalConfig.grantedCapabilities.includes('sync.state');
-    if (canSync && (params.makeActiveSync || !nextActiveSync)) {
-        nextActiveSync = finalConfig.id;
-    }
+        let nextActiveSync = syncStore.getState().activeSyncSourceId;
+        const canSync = finalConfig.grantedCapabilities.includes('sync.state');
+        if (canSync && (params.makeActiveSync || !nextActiveSync)) {
+            nextActiveSync = finalConfig.id;
+        }
 
-    if (finalCredential) {
-        await saveSourceCredential(finalCredential, {
-            persistWebSession: params.persistWebSession,
-            setActiveSync: nextActiveSync === finalConfig.id,
+        if (!canSync && nextActiveSync === finalConfig.id) nextActiveSync = null;
+        await replaceSourceState({
+            active: nextActiveSync,
+            sources: nextSources,
+            resetId: identityChanged ? finalConfig.id : undefined,
+            credential: { sourceId: finalConfig.id, entry: finalCredential, persist: params.persistWebSession },
         });
-    }
-    await saveBookSources(nextSources);
-    await saveActiveSyncSourceId(nextActiveSync);
-    providerRegistry.setActiveSyncSourceId(nextActiveSync);
+        providerRegistry.register(provider);
+        if (identityChanged) removeRemoteCatalog(finalConfig.id);
+        providerRegistry.setActiveSyncSourceId(nextActiveSync);
 
-    const lastSeq = nextActiveSync ? await getSyncCursor(nextActiveSync) : 0;
-    syncStore.setState({
-        sources: nextSources,
-        activeSyncSourceId: nextActiveSync,
-        lastSeq,
-        lastError: null,
+        const lastSeq = nextActiveSync ? await getSyncCursor(nextActiveSync) : 0;
+        syncStore.setState({
+            sources: nextSources,
+            activeSyncSourceId: nextActiveSync,
+            lastSeq,
+            lastError: null,
+        });
+        return nextActiveSync;
     });
+
 
     if (finalConfig.grantedCapabilities.includes('catalog.read')) {
         await refreshSourceCatalog(finalConfig.id).catch(() => {});
     }
     void probeSourceHealth(finalConfig.id).catch(() => {});
     if (nextActiveSync === finalConfig.id) {
-        await syncNow().catch(() => {});
+        await syncNow({ automatic: true }).catch(() => {});
     }
 
     return finalConfig;
@@ -760,52 +829,60 @@ export async function completeWebOAuthCallbackIfPresent(): Promise<BookSourceCon
 }
 
 export async function removeBookSource(sourceId: string): Promise<void> {
+    await assertSourceRevision(providerRegistry.revision);
     const provider = providerRegistry.get(sourceId);
     if (provider?.isAuthenticated() && provider.revokeSession) {
         await provider.revokeSession().catch(() => {});
     }
-    providerRegistry.unregister(sourceId);
-    await deleteSourceCredential(sourceId).catch(() => {});
-    removeRemoteCatalog(sourceId);
+    await withSourceWrite(async () => {
+        if (providerRegistry.get(sourceId) !== provider) return;
+        const remaining = syncStore.getState().sources.filter(s => s.id !== sourceId);
+        let nextActiveSync = syncStore.getState().activeSyncSourceId;
+        if (nextActiveSync === sourceId) {
+            const fallback = remaining.find(
+                s => s.enabled && !s.sessionExpired && s.grantedCapabilities.includes('sync.state'),
+            );
+            nextActiveSync = fallback?.id ?? null;
+        }
 
-    const remaining = syncStore.getState().sources.filter(s => s.id !== sourceId);
-    let nextActiveSync = syncStore.getState().activeSyncSourceId;
-    if (nextActiveSync === sourceId) {
-        const fallback = remaining.find(
-            s => s.enabled && !s.sessionExpired && s.grantedCapabilities.includes('sync.state'),
-        );
-        nextActiveSync = fallback?.id ?? null;
-    }
+        await replaceSourceState({
+            active: nextActiveSync,
+            sources: remaining,
+            resetId: sourceId,
+            credential: { sourceId, entry: null, persist: false },
+        });
+        providerRegistry.unregister(sourceId);
+        removeRemoteCatalog(sourceId);
+        providerRegistry.setActiveSyncSourceId(nextActiveSync);
 
-    await saveBookSources(remaining);
-    await saveActiveSyncSourceId(nextActiveSync);
-    providerRegistry.setActiveSyncSourceId(nextActiveSync);
-
-    const lastSeq = nextActiveSync ? await getSyncCursor(nextActiveSync) : 0;
-    const nextHealth = { ...syncStore.getState().sourceHealth };
-    delete nextHealth[sourceId];
-    syncStore.setState({
-        sources: remaining,
-        sourceHealth: nextHealth,
-        activeSyncSourceId: nextActiveSync,
-        lastSeq,
-        lastSyncAt: nextActiveSync ? syncStore.getState().lastSyncAt : null,
+        const lastSeq = nextActiveSync ? await getSyncCursor(nextActiveSync) : 0;
+        const nextHealth = { ...syncStore.getState().sourceHealth };
+        delete nextHealth[sourceId];
+        syncStore.setState({
+            sources: remaining,
+            sourceHealth: nextHealth,
+            activeSyncSourceId: nextActiveSync,
+            lastSeq,
+            lastSyncAt: nextActiveSync ? syncStore.getState().lastSyncAt : null,
+        });
     });
 }
 
 export async function setActiveSyncSource(sourceId: string | null): Promise<void> {
-    if (sourceId) {
-        const target = syncStore.getState().sources.find(s => s.id === sourceId);
-        if (!target || !target.grantedCapabilities.includes('sync.state')) {
-            throw new Error('Selected source does not support reading-state sync');
+    await withSourceWrite(async () => {
+        if (sourceId) {
+            const target = syncStore.getState().sources.find(s => s.id === sourceId);
+            if (!target || !target.grantedCapabilities.includes('sync.state')) {
+                throw new Error('Selected source does not support reading-state sync');
+            }
         }
-    }
-    await saveActiveSyncSourceId(sourceId);
-    providerRegistry.setActiveSyncSourceId(sourceId);
-    const lastSeq = sourceId ? await getSyncCursor(sourceId) : 0;
-    syncStore.setState({ activeSyncSourceId: sourceId, lastSeq });
+        await replaceSourceState({ active: sourceId, sources: syncStore.getState().sources });
+        providerRegistry.setActiveSyncSourceId(sourceId);
+        const lastSeq = sourceId ? await getSyncCursor(sourceId) : 0;
+        syncStore.setState({ activeSyncSourceId: sourceId, lastSeq });
+    });
     if (sourceId) {
-        await syncNow().catch(() => {});
+        await syncNow({ automatic: true }).catch(() => {});
     }
 }
 
@@ -813,26 +890,29 @@ export async function refreshSourceAuthMe(sourceId: string): Promise<AuthMeRespo
     const provider = providerRegistry.get(sourceId);
     if (!provider || !provider.isAuthenticated()) return null;
     const me = await provider.getAuthMe();
-    const nextSources = syncStore.getState().sources.map(s =>
-        s.id === sourceId
-            ? {
-                  ...s,
-                  authScope: me.auth_scope ?? s.authScope,
-                  grantedCapabilities: me.granted_capabilities,
-                  permissions: me.permissions,
-                  user: me.user,
-                  role: me.role,
-                  sessionId: me.session_id,
-                  sessionExpired: false,
-                  lastError: null,
-              }
-            : s,
-    );
-    const updatedSource = nextSources.find(s => s.id === sourceId);
-    if (updatedSource) provider.updateConfig(updatedSource);
-    await saveBookSources(nextSources);
-    syncStore.setState({ sources: nextSources });
-    return me;
+    return withSourceWrite(async () => {
+        if (providerRegistry.get(sourceId) !== provider) return null;
+        const nextSources = syncStore.getState().sources.map(s =>
+            s.id === sourceId
+                ? {
+                      ...s,
+                      authScope: me.auth_scope ?? s.authScope,
+                      grantedCapabilities: me.granted_capabilities,
+                      permissions: me.permissions,
+                      user: me.user,
+                      role: me.role,
+                      sessionId: me.session_id,
+                      sessionExpired: false,
+                      lastError: null,
+                  }
+                : s,
+        );
+        const updatedSource = nextSources.find(s => s.id === sourceId);
+        if (updatedSource) provider.updateConfig(updatedSource);
+        await saveBookSources(nextSources, providerRegistry.revision);
+        syncStore.setState({ sources: nextSources });
+        return me;
+    });
 }
 
 export async function updateSyncPreferences(patch: {
@@ -842,27 +922,41 @@ export async function updateSyncPreferences(patch: {
     const state = syncStore.getState();
     const autoSync = patch.autoSync ?? state.autoSync;
     const deviceName = patch.deviceName?.trim() || state.deviceName;
-    await setKv('auto_sync', autoSync);
-    await setKv('device_name', deviceName);
+    if (patch.autoSync !== undefined) {
+        if (!autoSync && scheduledSyncTimer) {
+            clearTimeout(scheduledSyncTimer);
+            scheduledSyncTimer = null;
+        }
+        await setKv('auto_sync', autoSync);
+    }
+    if (patch.deviceName !== undefined) await setKv('device_name', deviceName);
     setReaderDeviceNameCache(deviceName);
     syncStore.setState({ autoSync, deviceName });
 }
 
-export async function syncNow(options: { refreshCatalog?: boolean } = {}): Promise<void> {
+export async function syncNow(options: { refreshCatalog?: boolean; automatic?: boolean } = {}): Promise<void> {
+    if (options.automatic && !syncStore.getState().autoSync) return;
     const provider = providerRegistry.getActiveSyncProvider();
     if (!provider) {
         return;
     }
     if (inFlightSync) {
         rerunSyncRequested = true;
+        if (!options.automatic) manualRerun = true;
         if (options.refreshCatalog) {
             rerunRefreshCatalog = true;
         }
         return inFlightSync;
     }
 
-    inFlightSync = (async () => {
+    const syncPromise = (async () => {
         const syncSourceId = provider.sourceId;
+        const revision = providerRegistry.revision;
+        const stillCurrent = () =>
+            providerRegistry.revision === revision &&
+            providerRegistry.get(syncSourceId) === provider &&
+            providerRegistry.getActiveSyncSourceId() === syncSourceId &&
+            syncStore.getState().activeSyncSourceId === syncSourceId;
         let syncFailed = false;
         syncStore.setState({ syncing: true, lastError: null });
         try {
@@ -878,6 +972,19 @@ export async function syncNow(options: { refreshCatalog?: boolean } = {}): Promi
                 getCatalogVersion(syncSourceId),
             ]);
 
+            if (!validSyncDevice(deviceId, deviceName)) {
+                throw new Error(translate(readerStore.getState().preferences.locale, 'sync.deviceLimit'));
+            }
+            const snapshot = await collectDirtySyncBatch();
+            // A shorter name also repairs progress recorded on this device with an old overlong name.
+            for (const progress of snapshot.payload.reading_progress ?? []) {
+                if (progress.device_id === deviceId && !validSyncDevice(deviceId, progress.device_name)) {
+                    progress.device_name = deviceName;
+                }
+            }
+            const { batches, skipped } = splitSyncChanges(snapshot.payload);
+            let nextBatch = 0;
+            let pulling = false;
             let cursor = initialSeq;
             let page = 0;
             let lastServerTime = Date.now();
@@ -886,32 +993,50 @@ export async function syncNow(options: { refreshCatalog?: boolean } = {}): Promi
             let incomplete = false;
 
             while (page < MAX_SYNC_PAGES) {
-                const isFirstPage = page === 0;
-                const batch = isFirstPage ? await collectDirtySyncBatch() : null;
+                if (!stillCurrent()) return;
+                // Drain each server page sequence before starting the next upload.
+                const changes = pulling ? null : batches[nextBatch++];
 
+                const canSend = async () => {
+                    await assertSourceRevision(revision);
+                    if (options.automatic && (await getKv<boolean>('auto_sync')) === false) return false;
+                    return stillCurrent() && (!options.automatic || syncStore.getState().autoSync);
+                };
+                if (!await canSend()) return;
                 const res = await provider.sync({
                     device_id: deviceId,
                     device_name: deviceName,
                     since_seq: cursor,
                     limit: DEFAULT_SYNC_PAGE_LIMIT,
-                    changes: batch ? batch.payload : {},
-                });
+                    changes: changes ?? {},
+                }, canSend);
+
+                if (!stillCurrent()) return;
+                if (!validSyncPage(res, cursor)) {
+                    throw new Error(translate(readerStore.getState().preferences.locale, 'sync.incomplete'));
+                }
 
                 if (res.has_more && !(res.head_seq > cursor)) {
                     incomplete = true;
                     break;
                 }
 
-                const deltaResult = await applySyncDelta(
-                    syncSourceId,
-                    deviceId,
-                    readerStore.getState().activeBookId,
-                    res,
-                    batch ? batch.dirtyKeys : EMPTY_DIRTY_KEYS,
-                    batch ? batch.sentSnapshotTimestamps : EMPTY_SENT_TIMESTAMPS,
-                );
+                const deltaResult = await withSourceWrite(async () => {
+                    if (!stillCurrent()) return null;
+                    return applySyncDelta(
+                        syncSourceId,
+                        deviceId,
+                        readerStore.getState().activeBookId,
+                        res,
+                        changes ? syncKeysForPayload(changes) : EMPTY_DIRTY_KEYS,
+                        changes ? snapshot.sentSnapshotTimestamps : EMPTY_SENT_TIMESTAMPS,
+                        cursor,
+                        revision,
+                    );
+                });
 
-                if (deltaResult.remoteProgressOffer) {
+                if (!deltaResult || !stillCurrent()) return;
+                if (deltaResult.remoteProgressOffer?.bookId === readerStore.getState().activeBookId) {
                     setRemoteProgressOffer(deltaResult.remoteProgressOffer);
                 }
 
@@ -930,11 +1055,13 @@ export async function syncNow(options: { refreshCatalog?: boolean } = {}): Promi
                 }
                 page++;
 
-                incomplete = Boolean(res.has_more);
+                pulling = res.has_more;
+                incomplete = pulling || nextBatch < batches.length;
                 if (!incomplete) break;
             }
 
             await Promise.all([hydrateLocalLibrary(), refreshReaderAnnotationsAndPrefs()]);
+            if (!stillCurrent()) return;
 
             const catalogChanged =
                 Boolean(lastCatalogVersion) && lastCatalogVersion !== prevCatalogVersion;
@@ -943,35 +1070,32 @@ export async function syncNow(options: { refreshCatalog?: boolean } = {}): Promi
             } else if ((catalogChanged || anyRemoteStateDelta) && provider.hasCapability('catalog.read')) {
                 await refreshSourceCatalog(syncSourceId).catch(() => {});
             }
-            if (lastCatalogVersion) {
-                await setCatalogVersion(syncSourceId, lastCatalogVersion);
+            if (!stillCurrent()) return;
+            if (lastCatalogVersion && !provider.hasCapability('catalog.read')) {
+                await setCatalogVersion(syncSourceId, lastCatalogVersion, revision);
             }
             await hydrateReadingStats();
 
             const pendingCount = await countPendingSyncItems();
-            if (incomplete) {
-                if (syncStore.getState().activeSyncSourceId === syncSourceId) {
-                    syncStore.setState({ lastSeq: cursor, pendingCount });
-                }
-                throw new Error(translate(readerStore.getState().preferences.locale, 'sync.incomplete'));
+            if (!stillCurrent()) return;
+            if (incomplete || skipped) {
+                syncStore.setState({ lastSeq: cursor, pendingCount });
+                const key = incomplete ? 'sync.incomplete' : 'sync.itemLimit';
+                throw new Error(translate(readerStore.getState().preferences.locale, key, { count: skipped }));
             }
-            if (syncStore.getState().activeSyncSourceId === syncSourceId) {
-                syncStore.setState({
-                    syncing: false,
-                    lastSeq: cursor,
-                    lastSyncAt: lastServerTime,
-                    pendingCount,
-                    lastError: null,
-                });
-            } else {
-                syncStore.setState({
-                    syncing: false,
-                    pendingCount,
-                    lastError: null,
-                });
-            }
+            syncStore.setState({
+                lastSeq: cursor,
+                lastSyncAt: lastServerTime,
+                pendingCount,
+                lastError: null,
+            });
         } catch (err) {
+            if (!stillCurrent()) return;
             syncFailed = true;
+            // Earlier pages may have committed before a later request failed.
+            const saved = await Promise.all([getSyncCursor(syncSourceId), countPendingSyncItems()]).catch(() => null);
+            if (!stillCurrent()) return;
+            if (saved) syncStore.setState({ lastSeq: saved[0], pendingCount: saved[1] });
             const msg = err instanceof Error ? err.message : 'Sync failed';
             if (err instanceof ProtocolApiError && err.status === 401) {
                 const updated = syncStore.getState().sources.map(s =>
@@ -986,7 +1110,7 @@ export async function syncNow(options: { refreshCatalog?: boolean } = {}): Promi
                     syncing: false,
                     lastError: msg,
                 });
-                void saveBookSources(updated).catch(() => {});
+                void saveBookSources(updated, providerRegistry.revision).catch(() => {});
             } else {
                 syncStore.setState({
                     syncing: false,
@@ -995,18 +1119,22 @@ export async function syncNow(options: { refreshCatalog?: boolean } = {}): Promi
             }
             throw err;
         } finally {
+            syncStore.setState({ syncing: false });
             inFlightSync = null;
             const shouldRerun = rerunSyncRequested && !syncFailed && hasActiveSyncSource();
             const nextRefreshCatalog = rerunRefreshCatalog;
+            const automatic = !manualRerun;
+            manualRerun = false;
             rerunSyncRequested = false;
             rerunRefreshCatalog = false;
             if (shouldRerun) {
-                void syncNow({ refreshCatalog: nextRefreshCatalog }).catch(() => {});
+                void syncNow({ refreshCatalog: nextRefreshCatalog, automatic }).catch(() => {});
             }
         }
     })();
 
-    return inFlightSync;
+    inFlightSync = syncPromise;
+    return syncPromise;
 }
 
 export async function listSourceLibraries(sourceId: string): Promise<RemoteLibraryInfo[]> {
@@ -1056,7 +1184,7 @@ export function startBackgroundSyncLifecycle(): void {
     window.addEventListener('online', () => {
         const s = syncStore.getState();
         if (s.autoSync && hasActiveSyncSource()) {
-            void Promise.all([syncNow({ refreshCatalog: true }), refreshAllRemoteCatalogs()]).catch(
+            void Promise.all([syncNow({ refreshCatalog: true, automatic: true }), refreshAllRemoteCatalogs()]).catch(
                 () => {},
             );
         }
@@ -1067,7 +1195,7 @@ export function startBackgroundSyncLifecycle(): void {
             if (document.visibilityState === 'hidden') return;
             const s = syncStore.getState();
             if (s.autoSync && hasActiveSyncSource()) {
-                void syncNow().catch(() => {});
+                void syncNow({ automatic: true }).catch(() => {});
             }
         });
     }
@@ -1076,7 +1204,7 @@ export function startBackgroundSyncLifecycle(): void {
         if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
         const s = syncStore.getState();
         if (s.autoSync && hasActiveSyncSource()) {
-            void syncNow().catch(() => {});
+            void syncNow({ automatic: true }).catch(() => {});
         }
     }, 30_000);
     const maybe = interval as unknown as { unref?: () => void };

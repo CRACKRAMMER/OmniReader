@@ -4,6 +4,7 @@ import { useI18n } from '../../i18n/index.ts';
 import { useStore } from '../../stores/createStore.ts';
 import {
     addRemoteBookToShelf,
+    bookEditTarget,
     deleteBookEverywhere,
     deleteBookFromRemote,
     ensureBookCachedLocally,
@@ -119,11 +120,13 @@ async function compressCoverImage(file: File): Promise<Blob> {
 }
 
 export function BookDetailDrawer({
+    open = true,
     book,
     collections,
     onClose,
     onOpenBook,
 }: {
+    open?: boolean;
     book: UnifiedBookItem | null;
     collections: CollectionRecord[];
     onClose: () => void;
@@ -133,6 +136,7 @@ export function BookDetailDrawer({
     return (
         <BookDetailInner
             key={book.id}
+            open={open}
             book={book}
             collections={collections}
             onClose={onClose}
@@ -142,11 +146,13 @@ export function BookDetailDrawer({
 }
 
 function BookDetailInner({
+    open,
     book,
     collections,
     onClose,
     onOpenBook,
 }: {
+    open: boolean;
     book: UnifiedBookItem;
     collections: CollectionRecord[];
     onClose: () => void;
@@ -155,17 +161,58 @@ function BookDetailInner({
     const { t } = useI18n();
     const lib = useStore(libraryStore);
     const sync = useStore(syncStore);
-    const [title, setTitle] = useState(book.title);
-    const [author, setAuthor] = useState(book.author);
-    const [description, setDescription] = useState(book.description);
-    const [tagsInput, setTagsInput] = useState(book.tags.join(', '));
-    const [readingStatus, setReadingStatus] = useState<ReadingStatus>(book.readingStatus);
-    const [selectedCols, setSelectedCols] = useState<string[]>(book.collectionIds);
+    const [editTarget] = useState(() => bookEditTarget(book.primaryRemoteRef));
+    const sourceTags = editTarget
+        ? lib.remoteCatalogs[editTarget.sourceId]?.books.find(b => b.id === editTarget.remoteId)?.tags ?? []
+        : book.tags;
+    const originalTags = sourceTags.join(', ');
+    const [draft, setDraft] = useState<{
+        title?: string;
+        author?: string;
+        description?: string;
+        tagsInput?: string;
+        readingStatus?: ReadingStatus;
+        selectedCols?: string[];
+    }>({});
     const [busy, setBusy] = useState(false);
+    const [discardIntent, setDiscardIntent] = useState<'close' | 'open' | null>(null);
     const [deleteAction, setDeleteAction] = useState<
         'everywhere' | 'remote-only' | 'local-only' | null
     >(null);
     const coverInputRef = useRef<HTMLInputElement | null>(null);
+
+    const title = draft.title ?? book.title;
+    const author = draft.author ?? book.author;
+    const description = draft.description ?? book.description;
+    const tagsInput = draft.tagsInput ?? originalTags;
+    const readingStatus = draft.readingStatus ?? book.readingStatus;
+    const selectedCols = draft.selectedCols ?? book.collectionIds;
+
+    const isDirty = useMemo(() => {
+        if (draft.title !== undefined && draft.title !== book.title) return true;
+        if (draft.author !== undefined && draft.author !== book.author) return true;
+        if (draft.description !== undefined && draft.description !== book.description) return true;
+        if (draft.tagsInput !== undefined && draft.tagsInput !== originalTags) return true;
+        if (draft.readingStatus !== undefined && draft.readingStatus !== book.readingStatus) {
+            return true;
+        }
+        if (draft.selectedCols !== undefined) {
+            const origCols = [...book.collectionIds].sort().join(',');
+            const curCols = [...draft.selectedCols].sort().join(',');
+            if (curCols !== origCols) return true;
+        }
+        return false;
+    }, [draft, book, originalTags]);
+
+    const requestExit = (intent: 'close' | 'open') => {
+        if (busy) return;
+        if (isDirty) {
+            setDiscardIntent(intent);
+            return;
+        }
+        onClose();
+        if (intent === 'open') onOpenBook(book.id);
+    };
 
     const pushableEntries = useMemo(() => {
         const list: Array<{
@@ -195,7 +242,7 @@ function BookDetailInner({
     const [pushLibraryId, setPushLibraryId] = useState('');
     const [pushVisibility, setPushVisibility] = useState<BookVisibility>('private');
     const effectivePushEntry =
-        pushableEntries.find(e => e.source.id === pushTargetId) ?? pushableEntries[0] ?? null;
+        pushTargetId ? pushableEntries.find(e => e.source.id === pushTargetId) ?? null : pushableEntries[0] ?? null;
     const effectivePushSourceId = effectivePushEntry?.source.id ?? '';
     const effectivePushSource = effectivePushEntry?.source;
     const isPushMultiLib = Boolean(effectivePushEntry?.isMultiLib);
@@ -203,7 +250,7 @@ function BookDetailInner({
     const effectivePushLibraryId = isPushMultiLib
         ? pushAvailableLibraries.some(l => l.id === pushLibraryId)
             ? pushLibraryId
-            : (pushAvailableLibraries[0]?.id ?? '')
+            : pushLibraryId ? '' : (pushAvailableLibraries[0]?.id ?? '')
         : '';
     const selectedPushLibrary =
         pushAvailableLibraries.find(l => l.id === effectivePushLibraryId) ?? null;
@@ -262,7 +309,7 @@ function BookDetailInner({
         setBusy(true);
         try {
             const compressed = await compressCoverImage(file);
-            await updateBookCustomCover(book.id, compressed);
+            await updateBookCustomCover(book.id, compressed, editTarget);
             pushToast(t('detail.coverUpdated'), 'success');
         } catch (err) {
             pushToast(err instanceof Error ? err.message : 'Cover update failed', 'error');
@@ -274,7 +321,7 @@ function BookDetailInner({
     const handleResetCover = async () => {
         setBusy(true);
         try {
-            await updateBookCustomCover(book.id, undefined);
+            await updateBookCustomCover(book.id, undefined, editTarget);
             pushToast(t('detail.coverReset'), 'info');
         } finally {
             setBusy(false);
@@ -282,27 +329,36 @@ function BookDetailInner({
     };
 
     const toggleCollection = (id: string) => {
-        setSelectedCols(prev =>
-            prev.includes(id) ? prev.filter(c => c !== id) : [...prev, id],
-        );
+        setDraft(prev => {
+            const base = prev.selectedCols ?? book.collectionIds;
+            return {
+                ...prev,
+                selectedCols: base.includes(id) ? base.filter(c => c !== id) : [...base, id],
+            };
+        });
     };
 
     const handleSave = async (e: FormEvent) => {
         e.preventDefault();
+        if (busy) return;
         setBusy(true);
         try {
             const tags = tagsInput
                 .split(',')
                 .map(s => s.trim())
                 .filter(Boolean);
-            await updateBookMetadataAndState(book.id, {
-                title: title.trim() || book.title,
-                author: author.trim(),
-                description: description.trim(),
-                tags,
-                readingStatus,
-                collectionIds: selectedCols,
-            });
+            // The shelf merges metadata from several sources. Send only the user's edits.
+            const patch = {
+                ...(draft.title !== undefined && title.trim() && title.trim() !== book.title ? { title: title.trim() } : {}),
+                ...(draft.author !== undefined && author.trim() !== book.author ? { author: author.trim() } : {}),
+                ...(draft.description !== undefined && description.trim() !== book.description
+                    ? { description: description.trim() } : {}),
+                ...(draft.tagsInput !== undefined && tags.join(', ') !== originalTags ? { tags } : {}),
+                ...(draft.readingStatus !== undefined && readingStatus !== book.readingStatus ? { readingStatus } : {}),
+                ...(draft.selectedCols !== undefined ? { collectionIds: selectedCols } : {}),
+            };
+            if (Object.keys(patch).length) await updateBookMetadataAndState(book.id, patch, editTarget);
+            setDraft({});
             pushToast(t('common.save'), 'success');
             onClose();
         } catch (err) {
@@ -356,7 +412,12 @@ function BookDetailInner({
 
     return (
         <>
-            <Drawer open onClose={onClose} title={t('detail.title')} testId="book-detail-drawer">
+            <Drawer
+                open={open}
+                onClose={() => requestExit('close')}
+                title={t('detail.title')}
+                testId="book-detail-drawer"
+            >
                 <div className="flex flex-col sm:flex-row gap-4 mb-5">
                     <BookCover
                         id={book.id}
@@ -365,6 +426,7 @@ function BookDetailInner({
                         author={book.author}
                         format={book.format}
                         localCoverBlob={book.localCoverBlob}
+                        hasLocalCover={book.hasLocalCover}
                         hasRemoteCover={book.hasRemoteCover}
                         updatedAt={book.updatedAt}
                         className="w-24 sm:w-24 shrink-0"
@@ -400,10 +462,8 @@ function BookDetailInner({
                             <Button
                                 variant="primary"
                                 size="sm"
-                                onClick={() => {
-                                    onClose();
-                                    onOpenBook(book.id);
-                                }}
+                                disabled={busy}
+                                onClick={() => requestExit('open')}
                                 data-testid="detail-open-book"
                             >
                                 {t('common.open')}
@@ -411,7 +471,7 @@ function BookDetailInner({
                             <input
                                 ref={coverInputRef}
                                 type="file"
-                                accept="image/png,image/jpeg,image/webp,image/avif"
+                                accept="image/png,image/jpeg,image/webp,image/avif,image/gif"
                                 className="hidden"
                                 onChange={e => {
                                     const file = e.target.files?.[0];
@@ -429,7 +489,7 @@ function BookDetailInner({
                                 <IconImage size={13} />
                                 {t('detail.changeCover')}
                             </Button>
-                            {book.localCoverBlob ? (
+                            {book.hasLocalCover || book.localCoverBlob ? (
                                 <Button
                                     variant="ghost"
                                     size="sm"
@@ -467,7 +527,8 @@ function BookDetailInner({
                         <Input
                             type="text"
                             value={title}
-                            onChange={e => setTitle(e.target.value)}
+                            disabled={busy}
+                            onChange={e => setDraft(prev => ({ ...prev, title: e.target.value }))}
                             data-testid="detail-title-input"
                             className="h-9 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 text-sm text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
                         />
@@ -480,7 +541,8 @@ function BookDetailInner({
                         <Input
                             type="text"
                             value={author}
-                            onChange={e => setAuthor(e.target.value)}
+                            disabled={busy}
+                            onChange={e => setDraft(prev => ({ ...prev, author: e.target.value }))}
                             className="h-9 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 text-sm text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
                         />
                     </label>
@@ -492,26 +554,27 @@ function BookDetailInner({
                         <Input
                             type="text"
                             value={tagsInput}
-                            onChange={e => setTagsInput(e.target.value)}
+                            disabled={busy}
+                            onChange={e => setDraft(prev => ({ ...prev, tagsInput: e.target.value }))}
                             className="h-9 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 text-sm text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
                         />
                     </label>
 
-                    <div className="flex flex-col gap-1.5 text-xs">
+                    <fieldset disabled={busy} className="flex flex-col gap-1.5 text-xs">
                         <span className="font-medium text-[var(--text-secondary)]">
                             {t('detail.readingStatus')}
                         </span>
                         <Segmented<ReadingStatus>
                             aria-label={t('detail.readingStatus')}
                             value={readingStatus}
-                            onChange={setReadingStatus}
+                            onChange={val => setDraft(prev => ({ ...prev, readingStatus: val }))}
                             options={[
                                 { value: 'unread', label: t('status.unread') },
                                 { value: 'reading', label: t('status.reading') },
                                 { value: 'finished', label: t('status.finished') },
                             ]}
                         />
-                    </div>
+                    </fieldset>
 
                     {collections.length > 0 ? (
                         <div className="flex flex-col gap-1.5 text-xs">
@@ -525,6 +588,7 @@ function BookDetailInner({
                                         <button
                                             key={col.id}
                                             type="button"
+                                            disabled={busy}
                                             onClick={() => toggleCollection(col.id)}
                                             data-testid={`detail-col-${col.id}`}
                                             className={`px-2.5 py-1 rounded-full text-xs border transition-colors cursor-pointer ${
@@ -548,7 +612,8 @@ function BookDetailInner({
                         <Textarea
                             rows={3}
                             value={description}
-                            onChange={e => setDescription(e.target.value)}
+                            disabled={busy}
+                            onChange={e => setDraft(prev => ({ ...prev, description: e.target.value }))}
                             className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 text-sm text-[var(--text-primary)] outline-none focus:border-[var(--accent)] resize-none"
                         />
                     </label>
@@ -771,6 +836,18 @@ function BookDetailInner({
                 busy={busy}
                 onCancel={() => setDeleteAction(null)}
                 onConfirm={handleDeleteConfirmed}
+            />
+            <ConfirmDialog
+                open={discardIntent !== null}
+                title={t('common.close')}
+                message={t('detail.unsavedConfirm')}
+                onCancel={() => setDiscardIntent(null)}
+                onConfirm={() => {
+                    setDiscardIntent(null);
+                    setDraft({});
+                    onClose();
+                    if (discardIntent === 'open') onOpenBook(book.id);
+                }}
             />
         </>
     );

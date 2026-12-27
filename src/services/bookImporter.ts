@@ -7,9 +7,11 @@ import type {
     BookPayload,
     CatalogBook,
 } from '../types/index.ts';
+import type { OblpV1Provider } from '../providers/oblp/oblpProvider.ts';
 import { providerRegistry } from '../providers/registry.ts';
 import { isTauriRuntime } from '../providers/runtime.ts';
 import {
+    getBookCoverBlob,
     getBookMeta,
     getSyncedBookStates,
     ORIGINAL_BOOK_RESOURCE_PATH,
@@ -36,7 +38,7 @@ export function onBackgroundPdfCoverReady(listener: PdfCoverReadyListener): () =
 function scheduleBackgroundPdfCover(
     bookId: BookId,
     pdfBytes: Uint8Array,
-    remoteContext?: { sourceId?: string; remoteBook?: CatalogBook },
+    remoteContext?: { source: OblpV1Provider; remoteBook: CatalogBook },
 ): void {
     if (typeof document === 'undefined') return;
     void (async () => {
@@ -47,24 +49,20 @@ function scheduleBackgroundPdfCover(
             const nextMeta = await patchExistingBook(bookId, latest => ({
                 ...latest,
                 pageCount: latest.pageCount ?? generated.pageCount,
-                coverBlob: latest.coverBlob ?? generated.blob,
+                ...(latest.hasLocalCover || latest.coverBlob ? {} : { coverBlob: generated.blob }),
             }));
             if (!nextMeta) return;
-            for (const fn of pdfCoverReadyListeners) {
-                fn(bookId, nextMeta.coverBlob!, nextMeta.pageCount ?? generated.pageCount);
+            const effectiveCover = await getBookCoverBlob(bookId);
+            if (effectiveCover) {
+                for (const fn of pdfCoverReadyListeners) {
+                    fn(bookId, effectiveCover, nextMeta.pageCount ?? generated.pageCount);
+                }
             }
-            if (
-                remoteContext?.sourceId &&
-                remoteContext.remoteBook &&
-                remoteContext.remoteBook.can_edit &&
-                !remoteContext.remoteBook.has_cover &&
-                nextMeta.coverBlob
-            ) {
-                const provider = providerRegistry.get(remoteContext.sourceId);
-                if (provider?.putBookCover) {
-                    await provider
-                        .putBookCover(remoteContext.remoteBook.id, nextMeta.coverBlob, true)
-                        .catch(() => {});
+            if (remoteContext?.remoteBook.can_edit && !remoteContext.remoteBook.has_cover) {
+                const { source, remoteBook } = remoteContext;
+                if (providerRegistry.get(source.sourceId) === source && source.isAuthenticated()) {
+                    // A concurrent manual cover edit is local. Only offer the generated image.
+                    await source.putBookCover(remoteBook.id, generated.blob, true).catch(() => {});
                 }
             }
         } catch {
@@ -95,6 +93,28 @@ export function inferFilenameFromUrl(rawUrl: string): string {
     throw new Error('URL path must end with .txt, .md, .markdown, .epub, or .pdf');
 }
 
+function epubSearchBlocks(chapter: { text: string; html: string; blockStarts?: number[] }) {
+    const { text, blockStarts } = chapter;
+    if (blockStarts?.length) {
+        return blockStarts.map((start, blockIndex) => ({
+            blockIndex,
+            text: text.slice(start, blockIndex + 1 < blockStarts.length ? blockStarts[blockIndex + 1] - 1 : undefined),
+        }));
+    }
+    // Older imports have the same block IDs in their sanitized HTML. A newline
+    // alone is ambiguous because a single preformatted block may contain many.
+    if (chapter.html && typeof document !== 'undefined') {
+        const inert = document.createElement('template');
+        inert.innerHTML = chapter.html;
+        const blocks = Array.from(inert.content.querySelectorAll('[data-block-index]'), node => ({
+            blockIndex: Number(node.getAttribute('data-block-index')),
+            text: node.textContent ?? '',
+        }));
+        if (blocks.length) return blocks;
+    }
+    return [{ blockIndex: 0, text }];
+}
+
 export function buildSearchableChapters(
     payload: BookPayload,
     pdfPageTexts?: string[],
@@ -120,7 +140,7 @@ export function buildSearchableChapters(
         return payload.epubChapters.map((ch, idx) => ({
             chapterIndex: idx,
             chapterTitle: ch.title,
-            blocks: [{ blockIndex: 0, text: ch.text }],
+            blocks: epubSearchBlocks(ch),
         }));
     }
     if (!pdfPageTexts?.length) return [];
@@ -175,7 +195,7 @@ async function buildBundleFromParsedBytes(params: {
     let author = params.remoteBook?.author || existing?.author || '';
     let description = params.remoteBook?.description || existing?.description || '';
     const pageCount = params.remoteBook?.page_count ?? existing?.pageCount;
-    let coverBlob = existing?.coverBlob;
+    let coverBlob = existing?.coverBlob ?? (existing?.hasLocalCover ? await getBookCoverBlob(params.id) : undefined);
     let resources: Map<string, { mime: string; blob: Blob }> | undefined;
     let payload: BookPayload;
 
@@ -221,9 +241,9 @@ async function buildBundleFromParsedBytes(params: {
                 ? (raw.buffer as ArrayBuffer)
                 : raw.slice().buffer;
         const epub = await parseEpub(buf);
-        if (epub.title && !params.remoteBook?.title) title = epub.title;
-        if (epub.author && !params.remoteBook?.author) author = epub.author;
-        if (epub.description && !params.remoteBook?.description) description = epub.description;
+        if (!existing && epub.title && !params.remoteBook?.title) title = epub.title;
+        if (!existing && epub.author && !params.remoteBook?.author) author = epub.author;
+        if (!existing && epub.description && !params.remoteBook?.description) description = epub.description;
         if (epub.coverBlob && !coverBlob) coverBlob = epub.coverBlob;
         resources = new Map(epub.resources);
         const rawCopy = new Uint8Array(raw.byteLength);
@@ -259,8 +279,8 @@ async function buildBundleFromParsedBytes(params: {
         size: params.size,
         pageCount,
         hasLocalPayload: true,
-        onShelf: existing?.onShelf ?? true,
-        coverBlob,
+        onShelf: params.isNewImport ? true : (existing?.onShelf ?? true),
+        ...(coverBlob ? { coverBlob } : {}),
         readingStatus: useSynced ? syncedState.reading_status : existing?.readingStatus ?? 'unread',
         collectionIds: useSynced ? syncedState.collection_ids : existing?.collectionIds ?? [],
         stateUpdatedAt: useSynced ? syncedState.updated_at : existing ? bookStateTime(existing) : 0,
@@ -356,6 +376,7 @@ export async function importTauriPath(
     const filename = path.split(/[/\\]/).filter(Boolean).pop() ?? 'book.txt';
     const format = normalizeBookFormat(filename);
     const size = await invoke<number>('get_file_size', { path });
+    if (!Number.isSafeInteger(size) || size <= 0) throw new Error('Book file is empty or has an invalid size');
     if (size > MAX_BOOK_BYTES) {
         throw new Error('Book exceeds 100 MiB size limit');
     }
@@ -374,9 +395,11 @@ export async function importTauriPath(
                 length,
             });
             const chunk = toUint8Chunk(raw);
-            if (chunk.byteLength === 0) break;
+            if (!chunk.byteLength || chunk.byteLength > length) {
+                throw new Error('File size changed during import. Please select the file again.');
+            }
             hasher.update(chunk);
-            uploadBlobs.push(new Blob([chunk.slice()]));
+            if (format === 'txt' || format === 'md') uploadBlobs.push(new Blob([chunk.slice()]));
             offset += chunk.byteLength;
             if (size > 0) {
                 onProgress?.(Math.min(80, Math.round((offset / size) * 80)));
@@ -407,26 +430,12 @@ export async function importTauriPath(
             file = new File(uploadBlobs, filename);
         }
     } else {
-        const merged = new Uint8Array(size);
+        const finalBytes = new Uint8Array(size);
         let cursor = 0;
-        while (cursor < size) {
-            const length = Math.min(TAURI_READ_CHUNK, size - cursor);
-            const raw = await invoke<ArrayBuffer | Uint8Array | number[]>('read_file_bytes', {
-                path,
-                offset: cursor,
-                length,
-            });
-            const chunk = toUint8Chunk(raw);
-            if (chunk.byteLength === 0) break;
-            const take = Math.min(chunk.byteLength, size - cursor);
-            merged.set(chunk.subarray(0, take), cursor);
-            hasher.update(chunk.subarray(0, take));
-            cursor += take;
-            if (size > 0) {
-                onProgress?.(Math.min(80, Math.round((cursor / size) * 80)));
-            }
+        for await (const chunk of streamTauriChunks()) {
+            finalBytes.set(chunk, cursor);
+            cursor += chunk.byteLength;
         }
-        const finalBytes = cursor === size ? merged : merged.slice(0, cursor);
         const digest = hasher.digest();
         bundle = await buildBundleFromParsedBytes({
             id: bookIdentity(format, digest),
@@ -457,6 +466,8 @@ export async function importBytesAsBook(
     onProgress?: (pct: number) => void,
     sourceId?: string,
 ): Promise<BookMeta> {
+    const source = sourceId ? providerRegistry.get(sourceId) : undefined;
+    const revision = sourceId ? providerRegistry.revision : undefined;
     if (bytes.byteLength > MAX_BOOK_BYTES) {
         throw new Error('Book exceeds 100 MiB size limit');
     }
@@ -467,7 +478,11 @@ export async function importBytesAsBook(
     const computedId = bookIdentity(format, digest);
     const contentHash = bytesToHex(digest);
     const expectedRemoteHash = remoteBook?.content_hash?.trim().toLowerCase() ?? '';
-    if (/^[a-f0-9]{64}$/.test(expectedRemoteHash) && contentHash !== expectedRemoteHash) {
+    if (
+        (expectedRemoteHash && contentHash !== expectedRemoteHash) ||
+        (remoteBook && remoteBook.book_key !== computedId) ||
+        (remoteBook?.format && remoteBook.format !== format)
+    ) {
         throw new Error('Downloaded book failed SHA-256 integrity verification');
     }
 
@@ -478,7 +493,7 @@ export async function importBytesAsBook(
         const rawCopy = new Uint8Array(bytes.byteLength);
         rawCopy.set(bytes);
         bundle = await buildBundleFromParsedBytes({
-            id: remoteBook?.book_key ?? computedId,
+            id: computedId,
             contentHash,
             filename,
             format,
@@ -490,7 +505,7 @@ export async function importBytesAsBook(
         });
     } else {
         bundle = await buildBundleFromParsedBytes({
-            id: remoteBook?.book_key ?? computedId,
+            id: computedId,
             contentHash,
             filename,
             format,
@@ -501,9 +516,12 @@ export async function importBytesAsBook(
         });
     }
 
-    await saveBookBundle(bundle.meta, bundle.payload, bundle.resources);
+    if (sourceId && (!source || providerRegistry.get(sourceId) !== source || !source.isAuthenticated())) {
+        throw new Error('Book source changed during download');
+    }
+    await saveBookBundle(bundle.meta, bundle.payload, bundle.resources, revision);
     if (format === 'pdf' && !bundle.meta.coverBlob) {
-        scheduleBackgroundPdfCover(bundle.meta.id, bytes, { sourceId, remoteBook });
+        scheduleBackgroundPdfCover(bundle.meta.id, bytes, source && remoteBook ? { source, remoteBook } : undefined);
     }
     onProgress?.(100);
     return bundle.meta;
@@ -593,6 +611,7 @@ export async function downloadRemoteBook(
             onProgress?.(Math.min(75, Math.round((loaded / total) * 75)));
         }
     });
+    if (providerRegistry.get(sourceId) !== provider) throw new Error('Book source changed');
     return importBytesAsBook(
         bytes,
         remoteBook.filename,

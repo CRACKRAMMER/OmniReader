@@ -1,3 +1,20 @@
+import type { ReadingLocator } from '../types/index.ts';
+
+/** Only text ranges use blockProgress as a character offset within a block. */
+export function locatorBlockOffset(locator?: ReadingLocator | null): number {
+    if (!locator) return 0;
+    if (locator.charLength && locator.charLength > 0) return clamp01(locator.blockProgress ?? 0);
+    return clamp01(locator.blockOffsetRatio ?? 0);
+}
+
+/** Legacy progress records only identify the chapter fraction, not a point inside a paragraph. */
+export function locatorBlockIndex(locator?: ReadingLocator | null, explicitBlock?: boolean): number {
+    if (!locator) return 0;
+    if (!explicitBlock && locator.blockOffsetRatio === undefined &&
+        !locator.charLength && !locator.charOffset && locator.blockProgress > 0) return 0;
+    return locator.blockIndex;
+}
+
 export interface ReadingAnchor {
     chapterIndex: number;
     blockIndex: number;
@@ -33,6 +50,7 @@ function getPositiveClientRects(el: HTMLElement): DOMRect[] {
 /**
  * Captures the top/rightmost visible `[data-block-index]` element and sub-block offset
  * in a scroll container (or iframe window) so mode switches preserve the exact reading spot.
+ * Uses binary search (`O(log N)`) over monotonically ordered blocks.
  */
 export function captureScrollBlockAnchor(
     viewportRect: { top: number; left: number; right: number; bottom: number },
@@ -42,42 +60,77 @@ export function captureScrollBlockAnchor(
     chapterFraction: number,
 ): ReadingAnchor {
     const blocks = rootEl.querySelectorAll<HTMLElement>('[data-block-index]');
-    const margin = 12;
+    const count = blocks.length;
+    if (count === 0) {
+        return {
+            chapterIndex,
+            blockIndex: 0,
+            blockOffsetRatio: 0,
+            chapterFraction: clamp01(chapterFraction),
+        };
+    }
 
-    if (isVerticalRtl) {
-        const readEdge = viewportRect.right - margin;
-        for (const el of blocks) {
-            const rect = el.getBoundingClientRect();
-            if (rect.width <= 0 && rect.height <= 0) continue;
-            if (rect.left <= readEdge) {
-                const blockIndex = Number(el.getAttribute('data-block-index') ?? '0');
-                const passed = Math.max(0, rect.right - readEdge);
-                const ratio = rect.width > 4 ? clamp01(passed / rect.width) : 0;
-                return {
-                    chapterIndex,
-                    blockIndex: Number.isFinite(blockIndex) ? blockIndex : 0,
-                    blockOffsetRatio: Math.min(0.95, ratio),
-                    chapterFraction: clamp01(chapterFraction),
-                };
-            }
+    const margin = 12;
+    const readEdge = isVerticalRtl ? viewportRect.right - margin : viewportRect.top + margin;
+
+    const getVisibleRect = (idx: number): DOMRect | null => {
+        const r = blocks[idx].getBoundingClientRect();
+        return r.width > 0 || r.height > 0 ? r : null;
+    };
+
+    const isAtOrAfterReadEdge = (r: DOMRect): boolean =>
+        isVerticalRtl ? r.left <= readEdge : r.bottom >= readEdge;
+
+    let lo = 0;
+    let hi = count - 1;
+    let candidate = -1;
+
+    while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        let rect = getVisibleRect(mid);
+        let probe = mid;
+        // Skip hidden/empty elements near `mid` without breaking binary search monotonicity
+        while (!rect && probe < hi) {
+            probe++;
+            rect = getVisibleRect(probe);
         }
-    } else {
-        const readEdge = viewportRect.top + margin;
-        for (const el of blocks) {
-            const rect = el.getBoundingClientRect();
-            if (rect.width <= 0 && rect.height <= 0) continue;
-            if (rect.bottom >= readEdge) {
-                const blockIndex = Number(el.getAttribute('data-block-index') ?? '0');
-                const passed = Math.max(0, readEdge - rect.top);
-                const ratio = rect.height > 4 ? clamp01(passed / rect.height) : 0;
-                return {
-                    chapterIndex,
-                    blockIndex: Number.isFinite(blockIndex) ? blockIndex : 0,
-                    blockOffsetRatio: Math.min(0.95, ratio),
-                    chapterFraction: clamp01(chapterFraction),
-                };
-            }
+        if (!rect) {
+            hi = mid - 1;
+            continue;
         }
+        if (isAtOrAfterReadEdge(rect)) {
+            candidate = probe;
+            hi = mid - 1;
+        } else {
+            lo = probe + 1;
+        }
+    }
+
+    // Walk back a couple of siblings if any earlier block overlaps `readEdge` (e.g. floats/wrappers)
+    while (candidate > 0) {
+        const prevRect = getVisibleRect(candidate - 1);
+        if (prevRect && isAtOrAfterReadEdge(prevRect)) {
+            candidate--;
+        } else {
+            break;
+        }
+    }
+
+    if (candidate >= 0) {
+        const el = blocks[candidate];
+        const rect = el.getBoundingClientRect();
+        const blockIndex = Number(el.getAttribute('data-block-index') ?? '0');
+        const passed = isVerticalRtl
+            ? Math.max(0, rect.right - readEdge)
+            : Math.max(0, readEdge - rect.top);
+        const dim = isVerticalRtl ? rect.width : rect.height;
+        const ratio = dim > 4 ? clamp01(passed / dim) : 0;
+        return {
+            chapterIndex,
+            blockIndex: Number.isFinite(blockIndex) ? blockIndex : 0,
+            blockOffsetRatio: ratio,
+            chapterFraction: clamp01(chapterFraction),
+        };
     }
 
     return {
@@ -153,7 +206,7 @@ export function capturePaginatedBlockAnchor(
         return {
             chapterIndex,
             blockIndex: Number.isFinite(blockIndex) ? blockIndex : 0,
-            blockOffsetRatio: Math.min(0.95, ratio),
+            blockOffsetRatio: ratio,
             chapterFraction: clamp01(chapterFraction),
         };
     }
@@ -181,15 +234,28 @@ export function capturePaginatedAnchorAtWindow(
 ): ReadingAnchor {
     const colRect = colEl.getBoundingClientRect();
     const blocks = colEl.querySelectorAll<HTMLElement>('[data-block-index]');
+    const count = blocks.length;
+    if (count === 0) {
+        return {
+            chapterIndex,
+            blockIndex: 0,
+            blockOffsetRatio: 0,
+            chapterFraction: clamp01(chapterFraction),
+        };
+    }
+
     const winStart = Math.max(0, windowStart);
     const winEnd = winStart + Math.max(1, windowWidth);
     const pad = 4;
 
-    for (const el of blocks) {
-        const rects = getPositiveClientRects(el);
-        if (rects.length === 0) continue;
+    type LocalSpan = { start: number; end: number; weight: number };
+    const spanCache = new Map<number, LocalSpan[]>();
 
-        const localSpans = rects.map(r => {
+    const getLocalSpans = (idx: number): LocalSpan[] => {
+        const cached = spanCache.get(idx);
+        if (cached) return cached;
+        const rects = getPositiveClientRects(blocks[idx]);
+        const spans: LocalSpan[] = rects.map(r => {
             if (isVerticalRtl) {
                 const start = Math.max(0, colRect.right - r.right);
                 const end = Math.max(start, colRect.right - r.left);
@@ -199,10 +265,62 @@ export function capturePaginatedAnchorAtWindow(
             const end = Math.max(start, r.right - colRect.left);
             return { start, end, weight: r.height };
         });
+        spanCache.set(idx, spans);
+        return spans;
+    };
 
-        const hasVisible = localSpans.some(s => s.end > winStart + pad && s.start < winEnd - pad);
-        if (!hasVisible) continue;
+    const maxSpanEnd = (spans: LocalSpan[]): number => {
+        let m = -1;
+        for (let i = 0; i < spans.length; i++) {
+            if (spans[i].end > m) m = spans[i].end;
+        }
+        return m;
+    };
 
+    // Binary search for the earliest block whose progression end reaches past `winStart + pad`.
+    let lo = 0;
+    let hi = count - 1;
+    let firstCandidate = count;
+    while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        let probe = mid;
+        let spans = getLocalSpans(probe);
+        while (spans.length === 0 && probe < hi) {
+            probe++;
+            spans = getLocalSpans(probe);
+        }
+        if (spans.length === 0) {
+            hi = mid - 1;
+            continue;
+        }
+        if (maxSpanEnd(spans) > winStart + pad) {
+            firstCandidate = probe;
+            hi = mid - 1;
+        } else {
+            lo = probe + 1;
+        }
+    }
+
+    const scanStart = Math.max(0, firstCandidate - 2);
+    for (let i = scanStart; i < count; i++) {
+        const localSpans = getLocalSpans(i);
+        if (localSpans.length === 0) continue;
+
+        let minStart = Infinity;
+        let hasVisible = false;
+        for (let j = 0; j < localSpans.length; j++) {
+            const s = localSpans[j];
+            if (s.start < minStart) minStart = s.start;
+            if (s.end > winStart + pad && s.start < winEnd - pad) {
+                hasVisible = true;
+            }
+        }
+        if (!hasVisible) {
+            if (minStart >= winEnd - pad) break;
+            continue;
+        }
+
+        const el = blocks[i];
         const blockIndex = Number(el.getAttribute('data-block-index') ?? '0');
         const totalWeight = localSpans.reduce((acc, s) => acc + s.weight, 0);
         let passedWeight = 0;
@@ -220,7 +338,8 @@ export function capturePaginatedAnchorAtWindow(
         return {
             chapterIndex,
             blockIndex: Number.isFinite(blockIndex) ? blockIndex : 0,
-            blockOffsetRatio: totalWeight > 4 ? Math.min(0.95, clamp01(passedWeight / totalWeight)) : 0,
+            blockOffsetRatio:
+                totalWeight > 4 ? clamp01(passedWeight / totalWeight) : 0,
             chapterFraction: clamp01(chapterFraction),
         };
     }
@@ -250,7 +369,7 @@ export function resolvePaginatedElementDistance(
     const clampedRatio = clamp01(blockOffsetRatio);
     let chosen = rects[0];
 
-    if (clampedRatio > 0.02 && rects.length > 1) {
+    if (clampedRatio > 0 && rects.length > 1) {
         if (isVerticalRtl) {
             const totalW = rects.reduce((acc, r) => acc + r.width, 0);
             const targetW = totalW * clampedRatio;
@@ -274,7 +393,7 @@ export function resolvePaginatedElementDistance(
 
     if (isVerticalRtl) {
         const within =
-            rects.length === 1 && clampedRatio > 0.02 ? chosen.width * clampedRatio : 0;
+            rects.length === 1 && clampedRatio > 0 ? chosen.width * clampedRatio : 0;
         return Math.max(0, colRect.right - chosen.right + within);
     }
 
@@ -348,9 +467,16 @@ export function computeSnappedVerticalStops(
         return [{ start: 0, width: safeVp }];
     }
 
+    const sortedSpans =
+        spans.length > 1
+            ? Array.from(spans).sort((a, b) => a[0] - b[0] || a[1] - b[1])
+            : spans;
+    const spanCount = sortedSpans.length;
+
     const pages: VerticalPageStop[] = [];
     const minPageWidth = Math.max(48, Math.floor(safeVp * 0.35));
     let cursor = 0;
+    let firstRelevantIdx = 0;
 
     while (cursor < safeTotal - 2 && pages.length < 2000) {
         const idealEnd = cursor + safeVp;
@@ -359,13 +485,19 @@ export function computeSnappedVerticalStops(
             break;
         }
 
+        const minStart = cursor + minPageWidth;
+        // Advance lower pointer past spans that start at or before `minStart` (they can never qualify now or later)
+        while (firstRelevantIdx < spanCount && sortedSpans[firstRelevantIdx][0] <= minStart) {
+            firstRelevantIdx++;
+        }
+
         let snapEnd = idealEnd;
-        for (let i = 0; i < spans.length; i++) {
-            const [s, e] = spans[i];
-            if (s < idealEnd - 0.5 && e > idealEnd + 0.5 && s > cursor + minPageWidth) {
-                if (s < snapEnd) {
-                    snapEnd = s;
-                }
+        for (let i = firstRelevantIdx; i < spanCount; i++) {
+            const [s, e] = sortedSpans[i];
+            if (s >= idealEnd - 0.5) break;
+            if (e > idealEnd + 0.5) {
+                snapEnd = s;
+                break; // sorted ascending by `s`, so the first crossing span has minimum `s`
             }
         }
 
@@ -439,9 +571,18 @@ export function findVerticalPageIndex(
 ): number {
     if (pages.length <= 1) return 0;
     const d = Math.max(0, distFromRight);
-    for (let i = 0; i < pages.length; i++) {
-        const p = pages[i];
-        if (d < p.start + p.width - 1) return i;
+    let lo = 0;
+    let hi = pages.length - 1;
+    let ans = pages.length - 1;
+    while (lo <= hi) {
+        const mid = (lo + hi) >>> 1;
+        const p = pages[mid];
+        if (d < p.start + p.width - 1) {
+            ans = mid;
+            hi = mid - 1;
+        } else {
+            lo = mid + 1;
+        }
     }
-    return pages.length - 1;
+    return ans;
 }

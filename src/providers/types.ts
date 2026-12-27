@@ -93,6 +93,9 @@ export interface CatalogProvider {
         onProgress?: (loaded: number, total: number | null) => void,
     ): Promise<Uint8Array>;
     loadCoverObjectUrl(remoteId: string, cacheBust?: number): Promise<string | null>;
+    retainCover?(remoteId: string): void;
+    releaseCover?(remoteId: string): void;
+    evictCover?(remoteId: string): void;
 
     uploadBook?(
         file: File | Blob,

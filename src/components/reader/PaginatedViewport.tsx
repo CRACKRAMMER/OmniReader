@@ -63,6 +63,7 @@ export const PaginatedViewport = forwardRef<
         seekFraction?: number;
         seekBlockIndex?: number;
         seekBlockOffsetRatio?: number;
+        seekExplicitBlock?: boolean;
         seekAnchor?: string;
         seekNonce?: number;
         onPageInfoChange?: (info: PaginatedPageInfo) => void;
@@ -86,6 +87,7 @@ export const PaginatedViewport = forwardRef<
         seekFraction,
         seekBlockIndex,
         seekBlockOffsetRatio,
+        seekExplicitBlock,
         seekAnchor,
         seekNonce,
         onPageInfoChange,
@@ -332,6 +334,7 @@ export const PaginatedViewport = forwardRef<
                 resetToStart?: boolean;
                 targetAnchor?: string;
                 targetBlockOffsetRatio?: number;
+                explicitBlock?: boolean;
             } = {},
         ) => {
             const vp = viewportRef.current;
@@ -349,7 +352,9 @@ export const PaginatedViewport = forwardRef<
                 }
                 const hasBlockTarget =
                     targetBlock !== undefined &&
-                    (targetBlock > 0 || (options.targetBlockOffsetRatio ?? 0) > 0.01);
+                    (targetBlock > 0 ||
+                        Boolean(options.explicitBlock) ||
+                        (options.targetBlockOffsetRatio ?? 0) > 0);
                 if (hasBlockTarget) {
                     return colEl.querySelector<HTMLElement>(`[data-block-index="${targetBlock}"]`);
                 }
@@ -517,6 +522,7 @@ export const PaginatedViewport = forwardRef<
                     resetToStart: chapterChanged,
                     targetAnchor: seekAnchor,
                     targetBlockOffsetRatio: seekBlockOffsetRatio,
+                    explicitBlock: seekExplicitBlock,
                 },
             );
         });
@@ -530,6 +536,7 @@ export const PaginatedViewport = forwardRef<
         seekFraction,
         seekBlockIndex,
         seekBlockOffsetRatio,
+        seekExplicitBlock,
         seekAnchor,
         measureAndSync,
     ]);
@@ -557,6 +564,30 @@ export const PaginatedViewport = forwardRef<
         return () => ro.disconnect();
     }, [measureAndSync]);
 
+    const emitInfoRafRef = useRef<number | null>(null);
+
+    useEffect(() => {
+        return () => {
+            if (emitInfoRafRef.current !== null) {
+                cancelAnimationFrame(emitInfoRafRef.current);
+                emitInfoRafRef.current = null;
+            }
+        };
+    }, []);
+
+    const scheduleEmitCurrentPageInfo = useCallback(
+        (page: number, totalPages: number) => {
+            if (emitInfoRafRef.current !== null) {
+                cancelAnimationFrame(emitInfoRafRef.current);
+            }
+            emitInfoRafRef.current = requestAnimationFrame(() => {
+                emitInfoRafRef.current = null;
+                emitCurrentPageInfo(page, totalPages);
+            });
+        },
+        [emitCurrentPageInfo],
+    );
+
     const goToSpread = useCallback(
         (target: number, animate = true) => {
             const clamped = Math.max(0, Math.min(totalPagesRef.current - 1, target));
@@ -569,9 +600,11 @@ export const PaginatedViewport = forwardRef<
                 translateX: win.translateX,
                 clipLeftPx: win.clipLeftPx,
             }));
-            emitCurrentPageInfo(clamped, totalPagesRef.current);
+            // Defer anchor layout scan to the next animation frame so `applyTransformDirect`
+            // is never immediately followed by a synchronous forced reflow in the same frame.
+            scheduleEmitCurrentPageInfo(clamped, totalPagesRef.current);
         },
-        [applyTransformDirect, getPageWindow, emitCurrentPageInfo],
+        [applyTransformDirect, getPageWindow, scheduleEmitCurrentPageInfo],
     );
 
     const prevPage = useCallback(

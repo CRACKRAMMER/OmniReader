@@ -1,6 +1,6 @@
 {
     "productName": "OmniReader",
-    "version": "2.1.4",
+    "version": "2.2.0",
     "identifier": "com.crackrammer.omnireader",
     "build": {
         "frontendDist": "../dist",

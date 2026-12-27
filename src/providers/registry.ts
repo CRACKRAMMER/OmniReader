@@ -1,6 +1,9 @@
 import type { OblpV1Provider } from './oblp/oblpProvider.ts';
 
 export class ProviderRegistry {
+    /** Last configuration transaction observed by this tab. */
+    revision: string | null = null;
+
     private readonly providers = new Map<string, OblpV1Provider>();
     private activeSyncSourceId: string | null = null;
 

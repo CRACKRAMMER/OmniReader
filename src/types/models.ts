@@ -76,6 +76,8 @@ export interface ReadingLocator {
     charOffset: number;
     charLength?: number;
     blockProgress: number;
+    /** Visible position within a long block, independent of chapter progress. */
+    blockOffsetRatio?: number;
     percentage: number;
     chapterTitle?: string;
     snippet?: string;
@@ -107,6 +109,8 @@ export interface EpubChapterPayload {
     css: string;
     html: string;
     text: string;
+    /** UTF-16 starts of the rendered blocks in text, including empty blocks. */
+    blockStarts?: number[];
     assetPaths: string[];
     linear?: boolean;
 }
@@ -169,6 +173,7 @@ export interface BookMeta {
     size: number;
     pageCount?: number;
     hasLocalPayload: boolean;
+    hasLocalCover?: boolean;
     onShelf?: boolean;
     coverBlob?: Blob;
     readingStatus: ReadingStatus;
@@ -257,6 +262,7 @@ export interface UnifiedBookItem {
     remoteRefs: RemoteSourceRef[];
     primaryRemoteRef?: RemoteSourceRef;
     hasRemoteCover: boolean;
+    hasLocalCover?: boolean;
     localCoverBlob?: Blob;
     readingStatus: ReadingStatus;
     collectionIds: string[];
@@ -317,6 +323,10 @@ export interface ImportedFont {
     name: string;
     mime: string;
     dataUrl: string;
+    /** Optional in-memory Object URL backed by binary Blob in IndexedDB `assets` store. */
+    blobUrl?: string;
+    /** Optional asset ID in IndexedDB `assets` store. */
+    assetId?: string;
 }
 
 export interface ReaderInfoBarConfig {
@@ -340,6 +350,8 @@ export interface ReaderStatusBarPrefs {
 export interface ReaderBackgroundPrefs {
     enabled: boolean;
     dataUrl: string;
+    /** Optional asset ID in IndexedDB `assets` store when stored as a binary Blob. */
+    assetId?: string;
     blurPx: number;
     opacity: number;
 }
@@ -450,6 +462,8 @@ export interface AuthMeResponse {
 }
 
 export interface BookSourceConfig {
+    /** Local session binding. Absent on connections created before v2.2. */
+    connectionId?: string;
     id: string;
     name: string;
     kind: 'oblp-v1';
@@ -484,6 +498,7 @@ export interface BookSourceConfig {
 }
 
 export interface SourceCredentialEntry {
+    connection_id?: string;
     source_id: string;
     base_url: string;
     auth_type: AuthSchemeType;

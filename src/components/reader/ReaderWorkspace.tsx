@@ -20,9 +20,8 @@ import {
     setNativeVolumeKeyPaging,
     syncAndroidSystemBars,
 } from '../../services/deviceStatus.ts';
-import { useStore } from '../../stores/createStore.ts';
+import { shallowEqual, useStore } from '../../stores/createStore.ts';
 import {
-    addBookmarkAtCurrent,
     applyRemoteProgressOffer,
     closeReader,
     createHighlightAnnotation,
@@ -30,19 +29,24 @@ import {
     flushPendingPreferences,
     flushPendingProgress,
     flushReadingSession,
+    isNearbyBookmark,
+    jumpBackInReader,
     navigateReaderTo,
     openReaderSettings,
     readerStore,
     removeAnnotationEntry,
+    restoreAnnotationEntry,
     runReaderSearch,
     setPdfNumPages,
     setPdfOutline,
     setPdfPageTexts,
     setReaderDrawerTab,
     setTypographySheetOpen,
+    toggleBookmarkAtCurrent,
     updateAnnotationEntry,
     updateReaderPreferences,
     updateReaderProgress,
+    resumeReaderProgress,
 } from '../../stores/readerStore.ts';
 import { pushToast } from '../../stores/toastStore.ts';
 import type {
@@ -113,6 +117,7 @@ export function ReaderWorkspace() {
         loadError,
         currentLocator,
         navigationCommand,
+        locationHistory,
         remoteProgressOffer,
         activeBookAnnotations,
         preferences,
@@ -122,9 +127,32 @@ export function ReaderWorkspace() {
         settingsTab,
         pdfNumPages,
         pdfPageTexts,
-    } = useStore(readerStore);
+    } = useStore(
+        readerStore,
+        s => ({
+            activeBookId: s.activeBookId,
+            activeBook: s.activeBook,
+            payload: s.payload,
+            loadingBook: s.loadingBook,
+            loadError: s.loadError,
+            currentLocator: s.currentLocator,
+            navigationCommand: s.navigationCommand,
+            locationHistory: s.locationHistory,
+            remoteProgressOffer: s.remoteProgressOffer,
+            activeBookAnnotations: s.activeBookAnnotations,
+            preferences: s.preferences,
+            importedFonts: s.importedFonts,
+            activeDrawerTab: s.activeDrawerTab,
+            typographyOpen: s.typographyOpen,
+            settingsTab: s.settingsTab,
+            pdfNumPages: s.pdfNumPages,
+            pdfPageTexts: s.pdfPageTexts,
+        }),
+        shallowEqual,
+    );
 
     const rendererRef = useRef<RendererHandle | null>(null);
+    const lastScrubAtRef = useRef<number>(0);
     const [pendingSelection, setPendingSelection] = useState<SelectionResolution | null>(null);
     const [annotationDialog, setAnnotationDialog] = useState<AnnotationDialogState>(null);
     const [pageMetrics, setPageMetrics] = useState<ReaderPageMetrics | null>(null);
@@ -200,6 +228,7 @@ export function ReaderWorkspace() {
         if (!activeBookId) return;
         const onVolumeKey = (e: Event) => {
             if (!volumePaging) return;
+            resumeReaderProgress();
             const detail = (e as CustomEvent<'up' | 'down'>).detail;
             if (detail === 'up') {
                 rendererRef.current?.prev();
@@ -215,10 +244,8 @@ export function ReaderWorkspace() {
         chromeVisible ||
         activeDrawerTab !== null ||
         typographyOpen ||
-        ttsOpen ||
         brightnessOpen ||
         shortcutsOpen ||
-        pendingSelection !== null ||
         annotationDialog !== null ||
         loadingBook ||
         Boolean(loadError);
@@ -364,6 +391,7 @@ export function ReaderWorkspace() {
             if (lightboxImage) return;
             if (shortcutsOpen) return;
             if (annotationDialog || activeDrawerTab !== null || typographyOpen) return;
+            if (document.querySelector('[role="listbox"]')) return;
             if (e.key === 'Escape') {
                 if (pendingSelection) {
                     setPendingSelection(null);
@@ -379,11 +407,15 @@ export function ReaderWorkspace() {
                 }
                 return;
             }
+            if (brightnessOpen) return;
             if (e.ctrlKey || e.metaKey || e.altKey) return;
 
             // Space activates the focused button, including when its icon is the event target.
             if (e.key === ' ' && target?.closest?.('button, [role="button"]')) return;
 
+            if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(e.key)) {
+                resumeReaderProgress();
+            }
             if (e.key === 'ArrowLeft') {
                 e.preventDefault();
                 if (isVerticalRtl) rendererRef.current?.next();
@@ -484,9 +516,15 @@ export function ReaderWorkspace() {
     );
 
     const handleAddBookmark = async () => {
-        const bm = await addBookmarkAtCurrent();
-        if (bm) {
+        const res = await toggleBookmarkAtCurrent();
+        if (!res) return;
+        if (res.action === 'added') {
             pushToast(t('reader.bookmarks'), 'success');
+        } else {
+            pushToast(t('reader.bookmarkRemoved'), 'info', 5200, {
+                label: t('common.undo'),
+                onClick: () => restoreAnnotationEntry(res.annotation),
+            });
         }
     };
 
@@ -548,18 +586,16 @@ export function ReaderWorkspace() {
                 chapterTitle: activeBook?.title,
             };
         }
-        navigateReaderTo(locator, { recordHistory: true, immediate: true });
+        const now = Date.now();
+        const recordHistory = now - lastScrubAtRef.current > 1500;
+        lastScrubAtRef.current = now;
+        navigateReaderTo(locator, { recordHistory, immediate: false });
     };
 
-    const hasNearbyBookmark = useMemo(() => {
-        const curPct = currentLocator?.percentage ?? 0;
-        return activeBookAnnotations.some(
-            a =>
-                a.kind === 'bookmark' &&
-                a.deletedAt === null &&
-                Math.abs(a.locator.percentage - curPct) < 0.015,
-        );
-    }, [activeBookAnnotations, currentLocator?.percentage]);
+    const hasNearbyBookmark = useMemo(
+        () => activeBookAnnotations.some(a => isNearbyBookmark(a, currentLocator)),
+        [activeBookAnnotations, currentLocator],
+    );
 
     const handleTtsChapterFinished = useCallback((): boolean => {
         if (!payload) return false;
@@ -600,10 +636,10 @@ export function ReaderWorkspace() {
     }, [payload, currentLocator?.chapterIndex]);
 
     const handleProgressCallback = useCallback((loc: ReadingLocator) => {
-        void updateReaderProgress(loc, false);
-    }, []);
+        if (activeBookId === readerStore.getState().activeBookId) void updateReaderProgress(loc, false);
+    }, [activeBookId]);
 
-    const handleEpubLinkNav = useCallback((loc: ReadingLocator) => {
+    const handleLinkNav = useCallback((loc: ReadingLocator) => {
         navigateReaderTo(loc, { recordHistory: true, immediate: true });
     }, []);
 
@@ -619,7 +655,8 @@ export function ReaderWorkspace() {
     const popoverPosition = pendingSelection
         ? {
               x: (pendingSelection.rect.left + pendingSelection.rect.right) / 2,
-              y: pendingSelection.rect.top,
+              top: pendingSelection.rect.top,
+              bottom: pendingSelection.rect.bottom,
           }
         : null;
 
@@ -812,6 +849,7 @@ export function ReaderWorkspace() {
             {/* Floating Reader Top Bar Overlay (zero reflow on toggle!) */}
             <header
                 aria-hidden={!effectiveChromeVisible}
+                inert={!effectiveChromeVisible || undefined}
                 data-testid="reader-top-bar"
                 className={`absolute inset-x-0 top-0 z-30 bg-[var(--bg-surface)]/95 backdrop-blur-md border-b border-[var(--border-subtle)] shadow-[var(--shadow-card)] pt-[var(--reader-header-safe-top,var(--safe-top))] transition-all duration-200 ease-out ${
                     effectiveChromeVisible
@@ -903,6 +941,9 @@ export function ReaderWorkspace() {
 
             {/* Reader Content Area (Utilizes top cutout & bottom navigation area; drawers/menus clear safe insets separately) */}
             <main
+                onWheelCapture={resumeReaderProgress}
+                onTouchMoveCapture={resumeReaderProgress}
+                onPointerDownCapture={resumeReaderProgress}
                 className="relative flex-1 min-h-0 flex flex-col z-10"
                 style={{
                     paddingTop: showTopInfoBar ? undefined : '4px',
@@ -965,6 +1006,7 @@ export function ReaderWorkspace() {
                                 key={payload.id}
                                 ref={rendererRef}
                                 markdown={payload.markdown}
+                                onLinkNav={handleLinkNav}
                                 currentLocator={currentLocator}
                                 navigationCommand={navigationCommand}
                                 annotations={activeBookAnnotations}
@@ -982,6 +1024,7 @@ export function ReaderWorkspace() {
                                 ref={rendererRef}
                                 bookId={payload.id}
                                 chapters={payload.epubChapters}
+                                onReadingInput={resumeReaderProgress}
                                 currentLocator={currentLocator}
                                 navigationCommand={navigationCommand}
                                 annotations={activeBookAnnotations}
@@ -989,7 +1032,7 @@ export function ReaderWorkspace() {
                                 importedFonts={importedFonts}
                                 onProgressChange={handleProgressCallback}
                                 onPageMetricsChange={setPageMetrics}
-                                onNavigateTo={handleEpubLinkNav}
+                                onNavigateTo={handleLinkNav}
                                 onTextSelection={handleTextSelection}
                                 onClickAnnotation={handleClickAnnotation}
                                 onCenterTap={handleToggleImmersive}
@@ -1006,6 +1049,7 @@ export function ReaderWorkspace() {
                                 annotations={activeBookAnnotations}
                                 preferences={preferences}
                                 chromeVisible={effectiveChromeVisible}
+                                hasRemoteOffer={Boolean(remoteProgressOffer)}
                                 extractTextRequested={activeDrawerTab === 'search'}
                                 onOutlineLoaded={setPdfOutline}
                                 onPageTextsLoaded={texts => {
@@ -1039,8 +1083,29 @@ export function ReaderWorkspace() {
                 ) : null}
             </main>
 
-            {/* Floating Bottom Stack: Quick Brightness Bar + TTS Bar + Customizable Bottom Control Panel (zero reflow!) */}
+            {/* Floating Bottom Stack: Return Pill + Quick Brightness Bar + TTS Bar + Customizable Bottom Control Panel (zero reflow!) */}
             <div className="absolute inset-x-0 bottom-0 z-30 flex flex-col pointer-events-none">
+                {locationHistory.length > 0 ? (
+                    <div className="flex justify-center mb-2 px-3">
+                        <button
+                            type="button"
+                            data-testid="reader-jump-back-pill"
+                            onClick={() => jumpBackInReader()}
+                            className="pointer-events-auto inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-full bg-[var(--bg-surface)]/95 backdrop-blur-md border border-[var(--border-strong)] shadow-[var(--shadow-float)] text-xs font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)] cursor-pointer transition-colors"
+                        >
+                            <IconChevronLeft size={14} />
+                            <span>{t('reader.jumpBack')}</span>
+                            <span className="font-mono text-[11px] text-[var(--text-muted)] tabular-nums">
+                                {Math.round(
+                                    (locationHistory[locationHistory.length - 1]?.percentage ?? 0) *
+                                        100,
+                                )}
+                                %
+                            </span>
+                        </button>
+                    </div>
+                ) : null}
+
                 {/* Quick Brightness Bar (when triggered from toolbar) */}
                 {brightnessOpen ? (
                     <div
@@ -1088,10 +1153,12 @@ export function ReaderWorkspace() {
                         <TtsControlBar
                             key={payload?.id ?? 'none'}
                             open
+                            immersive={!effectiveChromeVisible}
                             payload={payload}
                             chapterIndex={currentLocator?.chapterIndex ?? 0}
                             textScript={textScript}
                             convertScript={convertScript}
+                            onExpand={() => setChromeVisible(true)}
                             onChapterFinished={handleTtsChapterFinished}
                             onClose={() => setTtsOpen(false)}
                         />
@@ -1102,6 +1169,7 @@ export function ReaderWorkspace() {
                 {showBottomProgressBar || bottomTools.length > 0 ? (
                     <footer
                         aria-hidden={!effectiveChromeVisible}
+                        inert={!effectiveChromeVisible || undefined}
                         data-testid="reader-bottom-bar"
                         className={`bg-[var(--bg-surface)]/95 backdrop-blur-md border-t border-[var(--border-subtle)] shadow-[var(--shadow-float)] pb-[var(--reader-footer-safe-bottom)] transition-all duration-200 ease-out ${
                             effectiveChromeVisible
@@ -1117,11 +1185,11 @@ export function ReaderWorkspace() {
                                 <IconButton
                                     iconOnly
                                     icon={<IconChevronLeft size={17} />}
-                                    onClick={() =>
-                                        isVerticalRtl
-                                            ? rendererRef.current?.next()
-                                            : rendererRef.current?.prev()
-                                    }
+                                    onClick={() => {
+                                        resumeReaderProgress();
+                                        if (isVerticalRtl) rendererRef.current?.next();
+                                        else rendererRef.current?.prev();
+                                    }}
                                     aria-label={
                                         isVerticalRtl ? t('reader.nextPage') : t('reader.prevPage')
                                     }
@@ -1134,7 +1202,7 @@ export function ReaderWorkspace() {
                                     min={isPdf ? 1 : 0}
                                     max={isPdf ? Math.max(1, pdfPageCount) : 1000}
                                     step={1}
-                                    aria-label="Reading progress"
+                                    aria-label={t('reader.readingProgressLabel')}
                                     data-testid="reader-progress-scrubber"
                                     value={
                                         isPdf
@@ -1155,11 +1223,11 @@ export function ReaderWorkspace() {
                                 <IconButton
                                     iconOnly
                                     icon={<IconChevronRight size={17} />}
-                                    onClick={() =>
-                                        isVerticalRtl
-                                            ? rendererRef.current?.prev()
-                                            : rendererRef.current?.next()
-                                    }
+                                    onClick={() => {
+                                        resumeReaderProgress();
+                                        if (isVerticalRtl) rendererRef.current?.prev();
+                                        else rendererRef.current?.next();
+                                    }}
                                     aria-label={
                                         isVerticalRtl ? t('reader.prevPage') : t('reader.nextPage')
                                     }
@@ -1209,16 +1277,14 @@ export function ReaderWorkspace() {
                 ) : null}
             </div>
 
-            {/* Eye-Care Warm Blue-Light Filter Overlay (standard alpha + sepia backdrop works on light, dark, OLED & EPUB iframes) */}
+            {/* Eye-Care Warm Blue-Light Filter Overlay (above drawers/modals/toasts so dark-room reading never flashes bright white) */}
             {preferences.eyeCareEnabled ? (
                 <div
                     aria-hidden="true"
                     data-testid="reader-eyecare-overlay"
-                    className="pointer-events-none fixed inset-0 z-40 transition-colors duration-200"
+                    className="pointer-events-none fixed inset-0 z-[95] transition-colors duration-200"
                     style={{
-                        backgroundColor: `rgba(255, 142, 24, ${Math.min(0.45, Math.max(0.06, preferences.eyeCareIntensity * 0.56)).toFixed(3)})`,
-                        backdropFilter: `sepia(${Math.min(0.55, Math.max(0.1, preferences.eyeCareIntensity * 0.65)).toFixed(2)})`,
-                        WebkitBackdropFilter: `sepia(${Math.min(0.55, Math.max(0.1, preferences.eyeCareIntensity * 0.65)).toFixed(2)})`,
+                        backgroundColor: `rgba(255, 162, 42, ${Math.min(0.42, Math.max(0.06, preferences.eyeCareIntensity * 0.52)).toFixed(3)})`,
                     }}
                 />
             ) : null}
@@ -1228,7 +1294,7 @@ export function ReaderWorkspace() {
                 <div
                     aria-hidden="true"
                     data-testid="reader-brightness-overlay"
-                    className="pointer-events-none fixed inset-0 z-40"
+                    className="pointer-events-none fixed inset-0 z-[95]"
                     style={{ backgroundColor: `rgba(0, 0, 0, ${webDimOpacity})` }}
                 />
             ) : null}
@@ -1291,7 +1357,19 @@ export function ReaderWorkspace() {
                 onDelete={
                     annotationDialog?.mode === 'edit'
                         ? async () => {
-                              await removeAnnotationEntry(annotationDialog.annotation.id);
+                              const deleted = await removeAnnotationEntry(annotationDialog.annotation.id);
+                              if (!deleted) return;
+                              pushToast(
+                                  deleted.kind === 'bookmark'
+                                      ? t('reader.bookmarkRemoved')
+                                      : t('reader.highlightDeleted'),
+                                  'info',
+                                  5200,
+                                  {
+                                      label: t('common.undo'),
+                                      onClick: () => restoreAnnotationEntry(deleted),
+                                  },
+                              );
                           }
                         : undefined
                 }

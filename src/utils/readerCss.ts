@@ -68,15 +68,21 @@ export function sanitizeFontFamily(raw: string | null | undefined): string {
 
 /**
  * Build validated `@font-face` declarations for user-imported local fonts.
+ * Prefers lightweight `blob:` URLs (backed by binary IDB `assets`) when present,
+ * falling back to validated `data:` URLs for compatibility.
  */
 export function buildImportedFontFaceCss(fonts: ImportedFont[]): string {
     return fonts
-        .filter(f => isSafeImportedFontDataUrl(f.dataUrl))
         .map(f => {
             const safeName = stripStyleBreakout(f.name)
                 .replace(/[^a-zA-Z0-9\u00A0-\uFFFF _.-]/g, '')
                 .trim();
             if (!safeName) return '';
+            const blobCandidate = typeof f.blobUrl === 'string' ? f.blobUrl.trim() : '';
+            if (blobCandidate && /^blob:/i.test(blobCandidate) && !/[\s"'()<>\\]/.test(blobCandidate)) {
+                return `@font-face { font-family: "${safeName}"; src: url("${blobCandidate}"); font-display: swap; }`;
+            }
+            if (!isSafeImportedFontDataUrl(f.dataUrl)) return '';
             return `@font-face { font-family: "${safeName}"; src: url("${f.dataUrl.trim()}"); font-display: swap; }`;
         })
         .filter(Boolean)
@@ -132,6 +138,28 @@ function splitCssDeclarations(cssText: string): string[] {
     return result;
 }
 
+/** Decode CSS backslash escapes (CSS Syntax §4.3.7) and strip CSS comments before security checks. */
+function decodeCssForInspection(raw: string): string {
+    const unescaped = raw.replace(
+        /\\([0-9a-fA-F]{1,6})[ \t\r\n\f]?|\\([^\r\n\f])/g,
+        (_full, hex: string | undefined, literal: string | undefined) => {
+            if (hex !== undefined) {
+                const cp = parseInt(hex, 16);
+                if (!Number.isFinite(cp) || cp === 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+                    return '\uFFFD';
+                }
+                return String.fromCodePoint(cp);
+            }
+            return literal ?? '';
+        },
+    );
+    return unescaped.replace(/\/\*[\s\S]*?\*\//g, '');
+}
+
+const DANGEROUS_CSS_FN_RE = /(?:expression\s*\(|javascript:|@import|image-set\s*\()/i;
+const URL_CAPABLE_PROP_RE =
+    /^(?:src|background|background-image|list-style|list-style-image|content|cursor|mask|mask-image|border-image|border-image-source|clip-path|filter|shape-outside)$/i;
+
 function sanitizeDeclarationBlock(cssText: string): string {
     const cleaned = stripStyleBreakout(cssText);
     const decls: string[] = [];
@@ -143,7 +171,13 @@ function sanitizeDeclarationBlock(cssText: string): string {
         if (!prop || !val) continue;
         if (!/^[a-zA-Z-][a-zA-Z0-9_-]*$/.test(prop)) continue;
         if (/^(?:behavior|-moz-binding)$/i.test(prop)) continue;
-        if (/(?:expression\s*\(|javascript:|@import|image-set\s*\()/i.test(val)) continue;
+
+        const decoded = decodeCssForInspection(val);
+        if (DANGEROUS_CSS_FN_RE.test(val) || DANGEROUS_CSS_FN_RE.test(decoded)) continue;
+
+        // Never re-emit decoded escapes as CSS syntax. Local font and image
+        // URLs are generated without escapes and checked against the allowlist.
+        if (val.includes('\\') && /url\s*\(/i.test(decoded)) continue;
 
         let blocked = false;
         val = val.replace(/url\(\s*([^)]*?)\s*\)/gi, (full, inner: string) => {
@@ -153,7 +187,7 @@ function sanitizeDeclarationBlock(cssText: string): string {
             blocked = true;
             return 'none';
         });
-        if (blocked && /^(?:src|background|background-image|list-style-image|content|cursor|mask|mask-image|border-image|border-image-source)$/i.test(prop)) {
+        if (blocked && (prop.startsWith('--') || URL_CAPABLE_PROP_RE.test(prop))) {
             continue;
         }
         decls.push(`${prop}: ${val}`);

@@ -12,6 +12,7 @@ import {
     refreshAllRemoteCatalogs,
     refreshSourceCatalog,
     removeRemoteBookFromShelf,
+    setCatalogFilters,
     setLibrarySourceFilter,
     setLibrarySubFilter,
 } from '../../stores/libraryStore.ts';
@@ -63,12 +64,14 @@ export function LibraryCatalogView({
         [enabledSources, lib],
     );
 
-    const [query, setQuery] = useState('');
-    const [formatFilter, setFormatFilter] = useState<BookFormat | 'all'>('all');
-    const [visibilityFilter, setVisibilityFilter] = useState<'all' | 'public' | 'private'>('all');
-    const [tagFilter, setTagFilter] = useState<string>('all');
-    const [sort, setSort] = useState<'recent' | 'title' | 'added' | 'size'>('recent');
-    const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
+    const {
+        query,
+        format: formatFilter,
+        visibility: visibilityFilter,
+        tag: tagFilter,
+        sort,
+        viewMode,
+    } = lib.catalogFilters;
     const [refreshing, setRefreshing] = useState(false);
     const [contextTarget, setContextTarget] = useState<BookContextTarget | null>(null);
     const { getTriggerProps } = useBookContextTrigger(setContextTarget);
@@ -427,16 +430,16 @@ export function LibraryCatalogView({
                         type="search"
                         nativeAppearance
                         value={query}
-                        onChange={e => setQuery(e.target.value)}
+                        onChange={e => setCatalogFilters({ query: e.target.value })}
                         placeholder={t('shelf.searchPlaceholder')}
                         data-testid="library-search-input"
-                        className="w-full h-9 pl-9 pr-3 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-sm text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                        className="w-full h-9 pl-9 pr-3 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-sm text-[var(--text-primary)] focus:border-[var(--accent)]"
                     />
                 </div>
 
                 <Select<'all' | 'public' | 'private'>
                     value={visibilityFilter}
-                    onChange={setVisibilityFilter}
+                    onChange={visibility => setCatalogFilters({ visibility })}
                     ariaLabel={t('library.visAll')}
                     testId="library-visibility-filter"
                     size="sm"
@@ -449,7 +452,7 @@ export function LibraryCatalogView({
 
                 <Select<BookFormat | 'all'>
                     value={formatFilter}
-                    onChange={setFormatFilter}
+                    onChange={format => setCatalogFilters({ format })}
                     ariaLabel={t('format.all')}
                     testId="library-format-filter"
                     size="sm"
@@ -465,7 +468,7 @@ export function LibraryCatalogView({
                 {allTags.length > 0 ? (
                     <Select<string>
                         value={effectiveTagFilter}
-                        onChange={setTagFilter}
+                        onChange={tag => setCatalogFilters({ tag })}
                         ariaLabel="Tag"
                         testId="library-tag-filter"
                         size="sm"
@@ -478,7 +481,7 @@ export function LibraryCatalogView({
 
                 <Select<'recent' | 'title' | 'added' | 'size'>
                     value={sort}
-                    onChange={setSort}
+                    onChange={nextSort => setCatalogFilters({ sort: nextSort })}
                     ariaLabel="Sort"
                     testId="library-sort-filter"
                     size="sm"
@@ -494,7 +497,7 @@ export function LibraryCatalogView({
                     <IconButton
                         iconOnly
                         icon={<IconGrid size={15} />}
-                        onClick={() => setViewMode('grid')}
+                        onClick={() => setCatalogFilters({ viewMode: 'grid' })}
                         aria-label="Grid view"
                         className={`p-1.5 rounded-md cursor-pointer ${
                             viewMode === 'grid'
@@ -505,7 +508,7 @@ export function LibraryCatalogView({
                     <IconButton
                         iconOnly
                         icon={<IconList size={15} />}
-                        onClick={() => setViewMode('list')}
+                        onClick={() => setCatalogFilters({ viewMode: 'list' })}
                         aria-label="List view"
                         className={`p-1.5 rounded-md cursor-pointer ${
                             viewMode === 'list'
@@ -550,6 +553,7 @@ export function LibraryCatalogView({
                                             author={book.author}
                                             format={book.format}
                                             localCoverBlob={book.localCoverBlob}
+                                            hasLocalCover={book.hasLocalCover}
                                             hasRemoteCover={book.hasRemoteCover}
                                             updatedAt={book.updatedAt}
                                             compact
@@ -666,18 +670,22 @@ export function LibraryCatalogView({
                                 {...getTriggerProps(book)}
                                 className="flex flex-wrap sm:flex-nowrap items-center justify-between gap-3 px-4 py-3 hover:bg-[var(--bg-elevated)]/40 transition-colors"
                             >
-                                <div className="flex items-center gap-3 min-w-0 flex-1">
+                                <button
+                                    type="button"
+                                    onClick={() => onOpenBook(book.id)}
+                                    className="flex items-center gap-3 min-w-0 flex-1 text-left cursor-pointer group"
+                                >
                                     <Badge>{book.format.toUpperCase()}</Badge>
                                     <div className="min-w-0 flex-1">
-                                        <div className="text-sm font-medium text-[var(--text-primary)] truncate">
+                                        <span className="block text-sm font-medium text-[var(--text-primary)] group-hover:text-[var(--accent)] truncate">
                                             {book.title}
-                                        </div>
-                                        <div className="text-xs text-[var(--text-muted)] truncate">
+                                        </span>
+                                        <span className="block text-xs text-[var(--text-muted)] truncate">
                                             {book.author || book.filename} · {formatBytes(book.size)}
                                             {primaryRef ? ` · ${primaryRef.sourceName}` : ''}
-                                        </div>
+                                        </span>
                                     </div>
-                                </div>
+                                </button>
                                 <div className="flex items-center gap-1.5 shrink-0">
                                     <Button
                                         size="sm"
@@ -709,6 +717,15 @@ export function LibraryCatalogView({
                                         className="whitespace-nowrap"
                                     >
                                         {t('library.readNow')}
+                                    </Button>
+                                    <Button
+                                        variant="plain"
+                                        onClick={() => onOpenDetail(book)}
+                                        aria-label={t('detail.title')}
+                                        data-testid={`library-row-detail-${book.id}`}
+                                        className="px-1.5 py-0.5 rounded text-xs text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
+                                    >
+                                        ···
                                     </Button>
                                 </div>
                             </div>

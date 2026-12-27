@@ -1,5 +1,5 @@
 import type { BookPayload, TextScriptMode } from '../types/index.ts';
-import { isDuplicateChapterHeading } from './textReader.ts';
+import { isDuplicateChapterHeading } from '../utils/chapterHeading.ts';
 
 const MAX_UTTERANCE_CHARS = 240;
 

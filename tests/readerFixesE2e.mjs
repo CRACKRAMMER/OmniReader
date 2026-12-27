@@ -470,6 +470,11 @@ async function verifyTtsContinuation(browser, url) {
         await id('txt-chapter-heading').first().waitFor();
         await page.keyboard.press('r');
         await id('tts-play-pause-btn').click();
+        await page.keyboard.press('f');
+        await id('tts-mini-pill').waitFor();
+        await page.getByRole('button', { name: /展开朗读条|Expand TTS/ }).click();
+        await id('tts-control-bar').waitFor();
+        assert.equal((await spoken()).length, 1, 'Expanding the player must not restart speech');
         await page.clock.pauseAt(new Date('2025-01-01T00:05:00Z'));
         await finishChapter();
         await page.clock.runFor(350);
@@ -501,6 +506,185 @@ async function verifyTtsContinuation(browser, url) {
     }
 }
 
+async function verifyEpubPreview(browser, url) {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 820 } });
+    const id = name => page.getByTestId(name);
+    const savedPercent = () => page.evaluate(async () => {
+        const db = await new Promise((resolve, reject) => {
+            const request = indexedDB.open('omnireader_v2');
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+        });
+        try {
+            const rows = await new Promise((resolve, reject) => {
+                const request = db.transaction('reading_progress').objectStore('reading_progress').getAll();
+                request.onsuccess = () => resolve(request.result);
+                request.onerror = () => reject(request.error);
+            });
+            return rows[0]?.locator.percentage;
+        } finally {
+            db.close();
+        }
+    });
+    try {
+        await page.goto(url);
+        await importLocalFile(page, 'preview.epub', 'application/epub+zip', await buildSevenChapterImageEpub());
+        await id('nav-tab-shelf').click();
+        await id('shelf-view').getByText('七章带图EPUB测试').first().click();
+        await id('epub-reader-iframe').waitFor();
+        const sheet = await openLayoutSettings(page);
+        await sheet.getByRole('radio', { name: /滚动|Scroll/ }).click();
+        await closeSettings(page);
+        const frame = id('epub-reader-iframe');
+        const firstChapter = frame.contentFrame().locator('[data-epub-chapter="0"]');
+        await firstChapter.waitFor();
+        await firstChapter.locator('img').first().dispatchEvent('click');
+        const image = id('image-lightbox-img');
+        await image.waitFor();
+        await image.evaluate(el => el.decode());
+        for (const [key, scale] of [['+', 1.75], ['+', 2.5], ['-', 1.75], ['0', 1]]) {
+            await page.keyboard.press(key);
+            await page.waitForFunction(expected => {
+                const el = document.querySelector('[data-testid="image-lightbox-img"]');
+                return el && Math.abs(el.getBoundingClientRect().width - el.naturalWidth * expected) < 0.1;
+            }, scale);
+        }
+        await page.keyboard.press('Escape');
+        await image.waitFor({ state: 'hidden' });
+        await id('reader-add-bookmark-btn').click();
+        const scrubber = await id('reader-progress-scrubber').boundingBox();
+        await page.mouse.click(scrubber.x + scrubber.width * 0.66, scrubber.y + scrubber.height / 2);
+        await frame.contentFrame().locator('[data-epub-chapter="4"]').waitFor();
+        await id('reader-exit-btn').click();
+        await id('nav-tab-notes').click();
+        await page.locator('[data-testid^=note-edit-]').first().click();
+        const editor = page.locator('[data-testid^=note-editor-]').first();
+        await editor.fill('Draft kept while checking the chapter');
+        await page.locator('[data-testid^=note-jump-]').first().click();
+        await id('reader-jump-back-pill').waitFor();
+        await frame.contentFrame().locator('[data-epub-chapter="0"]').waitFor();
+        assert.ok(await savedPercent() > 0.5, 'Opening the bookmark must preserve the previous reading position');
+        const bounds = await frame.boundingBox();
+        await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+        await page.mouse.wheel(0, 650);
+        await page.waitForFunction(() => {
+            const percent = parseInt(document.querySelector('[data-testid="reader-progress-pct"]')?.textContent);
+            return percent > 0 && percent < 12;
+        });
+        await id('reader-exit-btn').click();
+        await id('notes-hub-view').waitFor();
+        assert.equal(await editor.inputValue(), 'Draft kept while checking the chapter');
+        await page.locator('[data-testid^=note-save-]').first().click();
+        await editor.waitFor({ state: 'hidden' });
+        const saved = await savedPercent();
+        assert.ok(saved > 0 && saved < 0.12, 'Scrolling inside the EPUB must resume saving progress');
+
+        await id('nav-tab-shelf').click();
+        await id('shelf-view').getByText('七章带图EPUB测试').first().click();
+        await frame.contentFrame().locator('[data-epub-chapter="0"]').waitFor();
+        await page.evaluate(() => {
+            window.forwardedKeys = 0;
+            window.addEventListener('keydown', e => {
+                if (e.key === 'PageDown') window.forwardedKeys++;
+            });
+        });
+        await frame.contentFrame().locator('body').press('PageDown');
+        assert.equal(await page.evaluate(() => window.forwardedKeys), 1, 'Forward each reading key only once');
+    } finally {
+        await page.close();
+    }
+}
+
+async function verifyLongParagraphPosition(browser, url) {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 820 } });
+    const id = name => page.getByTestId(name);
+    try {
+        await page.goto(url);
+        const text = 'Chapter 1\n\n' + 'Alpha '.repeat(4200) + '\n\nChapter 2\nkept';
+        await importLocalFile(page, 'long-paragraph.txt', 'text/plain', Buffer.from(text));
+        await id('nav-tab-shelf').click();
+        const open = () => id('shelf-view').getByText('long-paragraph', { exact: true }).first().click();
+        await open();
+        const sheet = await openLayoutSettings(page);
+        await sheet.getByRole('radio', { name: /滚动|Scroll/ }).click();
+        await closeSettings(page);
+        const container = id('txt-scroll-container');
+        await container.waitFor();
+        await container.evaluate(el => el.scrollTop = 5600);
+        await page.waitForFunction(() => parseInt(document.querySelector('[data-testid="reader-progress-pct"]')?.textContent) > 10);
+        await id('reader-exit-btn').click();
+        await open();
+        await container.waitFor();
+        await page.waitForFunction(() => {
+            const scroll = document.querySelector('[data-testid="txt-scroll-container"]');
+            return scroll && Math.abs(scroll.scrollTop - 5600) < 10;
+        });
+    } finally {
+        await page.close();
+    }
+}
+
+async function verifyShelfAndReadingHistory(browser, url) {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 820 } });
+    const page = await context.newPage();
+    const id = name => page.getByTestId(name);
+    const errors = [];
+    page.on('pageerror', err => errors.push(err.message));
+    try {
+        await page.goto(url);
+        const paragraphs = Array.from({ length: 200 }, (_, i) => i + ' ' + 'one two three '.repeat(16));
+        const markdown = [
+            '---\ntitle: Metadata\n---', '# Overview', '[Jump inside](#details)',
+            ...paragraphs, '<h2 id="details">End section</h2>',
+        ].join('\n\n');
+        await importLocalFile(page, 'longform.md', 'text/markdown', Buffer.from(markdown));
+        await importLocalFile(page, 'another.txt', 'text/plain', Buffer.from('Another book'));
+        await id('nav-tab-shelf').click();
+        await id('shelf-select-toggle').click();
+        await id('shelf-search-input').fill('another');
+        await id('shelf-select-all-btn').click();
+        await id('batch-delete-local-btn').waitFor();
+        await id('shelf-search-input').fill('longform');
+        await id('batch-delete-local-btn').waitFor({ state: 'hidden' });
+        assert.equal(await id('shelf-select-all-btn').isDisabled(), false);
+        await id('shelf-select-toggle').click();
+        await id('shelf-search-input').fill('');
+        const open = () => id('shelf-view').getByText('longform', { exact: true }).first().click();
+        await open();
+        const link = id('md-reader-content').getByText('Jump inside');
+        await link.waitFor();
+        assert.deepEqual(await page.locator('[data-md-toc-id]').allTextContents(), ['Overview', 'End section']);
+        await link.click();
+        await page.waitForFunction(() => parseInt(document.querySelector('[data-testid="reader-progress-pct"]')?.textContent) > 90);
+        assert.match(new URL(page.url()).hash, /^#\/read\//);
+        const bounds = await id('reader-progress-scrubber').boundingBox();
+        await page.mouse.click(bounds.x + bounds.width * 0.60, bounds.y + bounds.height / 2);
+        const inMiddle = () => page.waitForFunction(() => {
+            const percent = parseInt(document.querySelector('[data-testid="reader-progress-pct"]')?.textContent);
+            return percent > 48 && percent < 75;
+        });
+        await inMiddle();
+        await id('reader-footer-next').click();
+        await id('reader-exit-btn').click();
+        await open();
+        await id('md-reader-content').waitFor();
+        await inMiddle();
+        await page.evaluate(() => {
+            const hash = location.hash;
+            history.replaceState({}, '', '#/shelf');
+            dispatchEvent(new PopStateEvent('popstate'));
+            history.replaceState({}, '', hash);
+            dispatchEvent(new PopStateEvent('popstate'));
+        });
+        await id('md-reader-content').waitFor();
+        await inMiddle();
+        assert.match(new URL(page.url()).hash, /^#\/read\//);
+        assert.deepEqual(errors, []);
+    } finally {
+        await context.close();
+    }
+}
+
 async function run() {
     const spa = await startSpaServer();
     const browser = await chromium.launch({
@@ -510,6 +694,9 @@ async function run() {
     const errors = [];
 
     try {
+        await verifyEpubPreview(browser, spa.url);
+        await verifyLongParagraphPosition(browser, spa.url);
+        await verifyShelfAndReadingHistory(browser, spa.url);
         await verifyPdfKeyboardControls(browser, spa.url);
         await verifyTtsContinuation(browser, spa.url);
         await verifyDelayedMarkdownToc(browser, spa.url);

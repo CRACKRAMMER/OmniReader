@@ -1,8 +1,10 @@
-import jschardet from 'jschardet';
 import type { TocItem, TxtChapter } from '../types/index.ts';
+import { isDuplicateChapterHeading } from '../utils/chapterHeading.ts';
 import { extractMarkdownTocFromBlocks } from '../utils/markdownBlocks.ts';
 
-export function detectTextEncoding(bytes: Uint8Array): string {
+export { isDuplicateChapterHeading };
+
+function detectBomOrUtf8Encoding(bytes: Uint8Array): string | null {
     if (bytes[0] === 0xff && bytes[1] === 0xfe) return 'utf-16le';
     if (bytes[0] === 0xfe && bytes[1] === 0xff) return 'utf-16be';
     if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) return 'utf-8';
@@ -10,13 +12,25 @@ export function detectTextEncoding(bytes: Uint8Array): string {
         new TextDecoder('utf-8', { fatal: true }).decode(bytes, { stream: true });
         return 'utf-8';
     } catch {
-        // Sample appears non-UTF-8; fall back to heuristic encoding detection.
+        return null;
     }
-    const sample = Array.from(bytes, byte => String.fromCharCode(byte)).join('');
-    const detected = jschardet.detect(sample).encoding?.toLowerCase();
-    const encoding =
-        detected === 'gb2312' || detected === 'gb18030' ? 'gb18030' : detected || 'gb18030';
+}
+
+export function detectTextEncoding(bytes: Uint8Array): string {
+    return detectBomOrUtf8Encoding(bytes) ?? 'gb18030';
+}
+
+export async function detectTextEncodingAsync(bytes: Uint8Array): Promise<string> {
+    const fast = detectBomOrUtf8Encoding(bytes);
+    if (fast) return fast;
+    // Lazy-load jschardet (~330 KB) ONLY for non-UTF-8 legacy encoded files (GBK/Big5/Shift-JIS).
     try {
+        const mod = await import('jschardet');
+        const detector = mod.default ?? mod;
+        const sample = Array.from(bytes, byte => String.fromCharCode(byte)).join('');
+        const detected = detector.detect(sample).encoding?.toLowerCase();
+        const encoding =
+            detected === 'gb2312' || detected === 'gb18030' ? 'gb18030' : detected || 'gb18030';
         new TextDecoder(encoding);
         return encoding;
     } catch {
@@ -35,14 +49,15 @@ export async function decodeTextChunks(
     let sampled = 0;
     let size = 0;
 
-    const initialize = () => {
+    const initialize = async () => {
         const sample = new Uint8Array(sampled);
         let offset = 0;
         for (const chunk of initial) {
             sample.set(chunk, offset);
             offset += chunk.length;
         }
-        decoder = new TextDecoder(detectTextEncoding(sample));
+        const encoding = await detectTextEncodingAsync(sample);
+        decoder = new TextDecoder(encoding);
         result.push(decoder.decode(sample, { stream: true }));
         initial.length = 0;
     };
@@ -53,13 +68,13 @@ export async function decodeTextChunks(
         } else {
             initial.push(bytes);
             sampled += bytes.length;
-            if (sampled >= 65536) initialize();
+            if (sampled >= 65536) await initialize();
         }
         size += bytes.length;
         onProgress?.(size);
     }
 
-    if (!decoder && sampled) initialize();
+    if (!decoder && sampled) await initialize();
     if (decoder) result.push(decoder.decode());
     return result.join('');
 }
@@ -86,21 +101,6 @@ interface DetectedHeading {
     lineNumber: number;
     title: string;
     level: number;
-}
-
-/**
- * Checks whether a TXT chapter's first paragraph duplicates its chapter heading
- * (ignoring whitespace differences) so renderers and TTS never output the title twice.
- */
-export function isDuplicateChapterHeading(
-    chapterTitle: string,
-    firstParagraph: string | undefined,
-): boolean {
-    if (!firstParagraph) return false;
-    const normTitle = chapterTitle.replace(/[\s\u3000]+/g, '').trim();
-    const normFirst = firstParagraph.replace(/[\s\u3000]+/g, '').trim();
-    if (!normTitle || !normFirst) return false;
-    return normTitle === normFirst;
 }
 
 export function extractTxtHeadings(lines: string[]): DetectedHeading[] {

@@ -1,4 +1,13 @@
-import { Button as IconButton, Card, Checkbox, Form, Input, Segmented } from '@crackrammer/prism-design-react';
+import {
+    Button as IconButton,
+    Card,
+    Checkbox,
+    Form,
+    Input,
+    Segmented,
+    Slider,
+    Switch,
+} from '@crackrammer/prism-design-react';
 import {
     useCallback,
     useEffect,
@@ -8,6 +17,7 @@ import {
     type FormEvent,
     type ReactNode,
 } from 'react';
+import { utf8Length } from '../../utils/syncBatches.ts';
 import { useI18n, type I18nKey } from '../../i18n/index.ts';
 import type { DiscoveredServer } from '../../providers/oblp/discovery.ts';
 import { isAndroidRuntime, isTauriRuntime } from '../../providers/runtime.ts';
@@ -29,8 +39,11 @@ import {
 import { useStore } from '../../stores/createStore.ts';
 import { hydrateLocalLibrary, libraryStore } from '../../stores/libraryStore.ts';
 import {
+    flushPendingPreferences,
+    flushPendingProgress,
     hydrateReaderStore,
     readerStore,
+    resetReaderPreferencesToDefaults,
     updateReaderPreferences,
 } from '../../stores/readerStore.ts';
 import { hydrateReadingStats } from '../../stores/statsStore.ts';
@@ -69,11 +82,14 @@ import type {
 } from '../../types/index.ts';
 import { exportTextFile } from '../../utils/fileExport.ts';
 import { formatBytes } from '../../utils/format.ts';
+import { READER_THEME_ORDER, READER_THEME_PRESETS } from '../../utils/readerThemes.ts';
+import type { ReaderThemePreset } from '../../types/index.ts';
 import { ReaderDisplaySettingsPanel } from '../reader/ReaderDisplaySettingsPanel.tsx';
 import { Badge } from '../ui/Badge.tsx';
 import { Button } from '../ui/Button.tsx';
 import { useDialogLayer } from '../ui/useDialogLayer.ts';
 import { ConfirmDialog } from '../ui/ConfirmDialog.tsx';
+import { Modal } from '../ui/Modal.tsx';
 import {
     IconBookOpen,
     IconCheck,
@@ -95,6 +111,24 @@ declare const __APP_VERSION__: string | undefined;
 export type SettingsCategory = 'general' | 'reading' | 'sources' | 'sync' | 'data';
 
 const APP_VERSION = typeof __APP_VERSION__ === 'string' && __APP_VERSION__ ? __APP_VERSION__ : '2.1.0';
+
+const READER_THEME_LABEL_KEYS: Record<ReaderThemePreset, I18nKey> = {
+    paper: 'readerTheme.paper',
+    sepia: 'readerTheme.sepia',
+    sage: 'readerTheme.sage',
+    mist: 'readerTheme.mist',
+    forest: 'readerTheme.forest',
+    oled: 'readerTheme.oled',
+};
+
+interface PendingBackupPreview {
+    raw: unknown;
+    exportedAt: number | null;
+    collections: number;
+    progress: number;
+    annotations: number;
+    sessions: number;
+}
 
 function describeError(err: unknown, fallback: string): string {
     if (err instanceof Error && err.message.trim()) return err.message;
@@ -286,6 +320,11 @@ function SettingsModalInner({
     const [busy, setBusy] = useState(false);
     const [oauthWaiting, setOauthWaiting] = useState(false);
     const [removeTarget, setRemoveTarget] = useState<BookSourceConfig | null>(null);
+    const [revokeTokenTarget, setRevokeTokenTarget] = useState<{
+        sourceId: string;
+        token: PersonalTokenInfo;
+    } | null>(null);
+    const [pendingBackup, setPendingBackup] = useState<PendingBackupPreview | null>(null);
     const [confirmClearCache, setConfirmClearCache] = useState(false);
     const [storageSummary, setStorageSummary] = useState<LocalStorageSummary | null>(null);
     const [checkingUpdate, setCheckingUpdate] = useState(false);
@@ -631,6 +670,7 @@ function SettingsModalInner({
     const handleExportBackup = async () => {
         setBusy(true);
         try {
+            await Promise.all([flushPendingPreferences(), flushPendingProgress()]);
             const snapshot = await exportLocalBackupSnapshot();
             const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
             const outcome = await exportTextFile(
@@ -640,7 +680,11 @@ function SettingsModalInner({
             );
             if (outcome === 'cancelled') return;
             pushToast(
-                outcome === 'copied' ? t('common.copied') : t('settings.backupExported'),
+                outcome === 'copied'
+                    ? t('common.copied')
+                    : outcome === 'shared'
+                      ? t('common.shared')
+                      : t('settings.backupExported'),
                 'success',
             );
         } catch (err) {
@@ -654,6 +698,10 @@ function SettingsModalInner({
         const trimmed = syncDeviceNameDraft.trim();
         if (!trimmed) {
             setSyncDeviceNameDraft(sync.deviceName);
+            return;
+        }
+        if (utf8Length(trimmed) > 128) {
+            pushToast(t('sync.deviceLimit'), 'error');
             return;
         }
         if (trimmed !== sync.deviceName) {
@@ -689,13 +737,42 @@ function SettingsModalInner({
         }
     };
 
-    const handleImportBackup = async (file: File | undefined) => {
+    const handleSelectBackupFile = async (file: File | undefined) => {
         if (!file) return;
-        setBusy(true);
         try {
             const text = await file.text();
             const parsed: unknown = JSON.parse(text);
-            const stats = await importLocalBackupSnapshot(parsed);
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                throw new Error('Invalid backup file: expected a JSON object');
+            }
+            const obj = parsed as Record<string, unknown>;
+            if (obj.schema_version !== 1) {
+                throw new Error(
+                    `Unsupported backup schema version: ${String(obj.schema_version ?? 'unknown')}`,
+                );
+            }
+            setPendingBackup({
+                raw: parsed,
+                exportedAt:
+                    typeof obj.exported_at === 'number' && Number.isFinite(obj.exported_at)
+                        ? obj.exported_at
+                        : null,
+                collections: Array.isArray(obj.collections) ? obj.collections.length : 0,
+                progress: Array.isArray(obj.reading_progress) ? obj.reading_progress.length : 0,
+                annotations: Array.isArray(obj.annotations) ? obj.annotations.length : 0,
+                sessions: Array.isArray(obj.reading_sessions) ? obj.reading_sessions.length : 0,
+            });
+        } catch (err) {
+            pushToast(describeError(err, 'Backup import failed'), 'error');
+        }
+    };
+
+    const handleConfirmImportBackup = async (forceRestore: boolean) => {
+        if (!pendingBackup) return;
+        setBusy(true);
+        try {
+            await Promise.all([flushPendingPreferences(), flushPendingProgress()]);
+            const stats = await importLocalBackupSnapshot(pendingBackup.raw, { forceRestore });
             await Promise.all([
                 hydrateLocalLibrary(),
                 hydrateReaderStore(),
@@ -703,6 +780,7 @@ function SettingsModalInner({
                 refreshPendingCount(),
             ]);
             scheduleAutoSync();
+            setPendingBackup(null);
             pushToast(
                 t('settings.backupImported', {
                     progress: stats.progressMerged,
@@ -1107,7 +1185,7 @@ function SettingsModalInner({
                                             variant="ghost"
                                             disabled={tokenBusy}
                                             onClick={() =>
-                                                void handleRevokePersonalToken(src.id, tok.id)
+                                                setRevokeTokenTarget({ sourceId: src.id, token: tok })
                                             }
                                             data-testid={`self-token-revoke-${tok.id}`}
                                             className="text-[var(--danger)]"
@@ -1259,14 +1337,13 @@ function SettingsModalInner({
                             </div>
 
                             {!isTauriRuntime() && selectedAuthType !== 'none' ? (
-                                <label className="flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer">
-                                    <Checkbox
-                                        nativeAppearance
+                                <label className="flex items-center justify-between gap-2 text-xs text-[var(--text-secondary)] cursor-pointer">
+                                    <span>{t('settings.persistWeb')}</span>
+                                    <Switch
                                         wrapLabel={false}
                                         checked={persistWeb}
                                         onChange={e => setPersistWeb(e.target.checked)}
                                     />
-                                    {t('settings.persistWeb')}
                                 </label>
                             ) : null}
 
@@ -1609,78 +1686,250 @@ function SettingsModalInner({
 
                             {/* Category 2: Reading Preferences */}
                             {activeCategory === 'reading' ? (
-                                <SettingsCard
-                                    title={t('settings.readingTitle')}
-                                    testId="settings-reading-section"
-                                >
-                                    <div className="flex flex-col gap-2">
-                                        <span className="text-xs font-medium text-[var(--text-secondary)]">
-                                            {t('typo.mode')}
-                                        </span>
-                                        <Segmented<'paginated' | 'scroll'>
-                                            aria-label={t('typo.mode')}
-                                            value={
-                                                preferences.paginationMode === 'scroll'
-                                                    ? 'scroll'
-                                                    : 'paginated'
-                                            }
-                                            onChange={mode =>
-                                                void updateReaderPreferences({
-                                                    paginationMode:
-                                                        mode === 'scroll'
-                                                            ? 'scroll'
-                                                            : preferences.paginationMode ===
-                                                                'paginated-double'
-                                                              ? 'paginated-double'
-                                                              : 'paginated-single',
-                                                })
-                                            }
-                                            className="w-full"
-                                            options={[
-                                                {
-                                                    value: 'paginated',
-                                                    label: t('typo.modePaginated'),
-                                                },
-                                                { value: 'scroll', label: t('typo.modeScroll') },
-                                            ]}
-                                        />
-                                        {preferences.paginationMode !== 'scroll' ? (
-                                            <label className="flex items-start justify-between gap-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-subtle)] px-3 py-2.5 cursor-pointer">
-                                                <div className="min-w-0 flex-1">
-                                                    <div className="text-xs font-medium text-[var(--text-primary)]">
-                                                        {t('typo.wideDoubleCol')}
-                                                    </div>
-                                                    <div className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug">
-                                                        {t('typo.wideDoubleColHint')}
-                                                    </div>
+                                <>
+                                    <SettingsCard
+                                        title={t('settings.readingQuickTitle')}
+                                        testId="settings-reading-quick-section"
+                                        trailing={
+                                            <Button
+                                                size="sm"
+                                                variant="ghost"
+                                                data-testid="settings-reset-reading-defaults-btn"
+                                                onClick={() =>
+                                                    void resetReaderPreferencesToDefaults().then(
+                                                        () =>
+                                                            pushToast(
+                                                                t('typo.resetDefaultsDone'),
+                                                                'info',
+                                                            ),
+                                                    )
+                                                }
+                                            >
+                                                {t('typo.resetDefaults')}
+                                            </Button>
+                                        }
+                                    >
+                                        <div className="flex flex-col gap-3">
+                                            <div className="flex flex-col gap-1.5">
+                                                <span className="text-xs font-medium text-[var(--text-secondary)]">
+                                                    {t('typo.theme')}
+                                                </span>
+                                                <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
+                                                    {READER_THEME_ORDER.map(presetId => {
+                                                        const pal = READER_THEME_PRESETS[presetId];
+                                                        const active =
+                                                            !preferences.useCustomColors &&
+                                                            preferences.readerTheme === presetId;
+                                                        return (
+                                                            <button
+                                                                key={presetId}
+                                                                type="button"
+                                                                data-testid={`settings-reader-theme-${presetId}`}
+                                                                onClick={() =>
+                                                                    void updateReaderPreferences({
+                                                                        readerTheme: presetId,
+                                                                        useCustomColors: false,
+                                                                    })
+                                                                }
+                                                                style={{
+                                                                    backgroundColor: pal.bg,
+                                                                    color: pal.text,
+                                                                }}
+                                                                className={`py-2 px-2 rounded-xl border text-xs font-medium transition-all cursor-pointer ${
+                                                                    active
+                                                                        ? 'ring-2 ring-[var(--accent)] border-transparent'
+                                                                        : 'border-[var(--border-subtle)]'
+                                                                }`}
+                                                            >
+                                                                <span className="block truncate">
+                                                                    {t(
+                                                                        READER_THEME_LABEL_KEYS[
+                                                                            presetId
+                                                                        ],
+                                                                    )}
+                                                                </span>
+                                                            </button>
+                                                        );
+                                                    })}
                                                 </div>
-                                                <Checkbox
-                                                    nativeAppearance
-                                                    wrapLabel={false}
-                                                    checked={
-                                                        preferences.paginationMode ===
-                                                        'paginated-double'
-                                                    }
-                                                    data-testid="settings-toggle-wide-double-column"
-                                                    onChange={e =>
-                                                        void updateReaderPreferences({
-                                                            paginationMode: e.target.checked
-                                                                ? 'paginated-double'
-                                                                : 'paginated-single',
-                                                        })
-                                                    }
-                                                    className="mt-0.5 accent-[var(--accent)] w-4 h-4 shrink-0 cursor-pointer"
-                                                />
-                                            </label>
-                                        ) : null}
-                                    </div>
-                                    <div className="pt-2 border-t border-[var(--border-subtle)]">
-                                        <ReaderDisplaySettingsPanel
-                                            preferences={preferences}
-                                            onUpdate={patch => void updateReaderPreferences(patch)}
-                                        />
-                                    </div>
-                                </SettingsCard>
+                                            </div>
+
+                                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                                <label className="flex flex-col gap-1 text-xs">
+                                                    <div className="flex justify-between text-[var(--text-secondary)]">
+                                                        <span>{t('typo.fontSize')}</span>
+                                                        <span className="font-mono tabular-nums">
+                                                            {preferences.fontSize}px
+                                                        </span>
+                                                    </div>
+                                                    <Slider
+                                                        nativeAppearance
+                                                        min={12}
+                                                        max={36}
+                                                        step={1}
+                                                        value={preferences.fontSize}
+                                                        onChange={e =>
+                                                            void updateReaderPreferences(
+                                                                { fontSize: Number(e.target.value) },
+                                                                { deferPersist: true },
+                                                            )
+                                                        }
+                                                        className="accent-[var(--accent)]"
+                                                    />
+                                                </label>
+
+                                                <label className="flex flex-col gap-1 text-xs">
+                                                    <div className="flex justify-between text-[var(--text-secondary)]">
+                                                        <span>{t('typo.lineHeight')}</span>
+                                                        <span className="font-mono tabular-nums">
+                                                            {preferences.lineHeight.toFixed(2)}
+                                                        </span>
+                                                    </div>
+                                                    <Slider
+                                                        nativeAppearance
+                                                        min={1.2}
+                                                        max={2.6}
+                                                        step={0.05}
+                                                        value={preferences.lineHeight}
+                                                        onChange={e =>
+                                                            void updateReaderPreferences(
+                                                                {
+                                                                    lineHeight: Number(
+                                                                        e.target.value,
+                                                                    ),
+                                                                },
+                                                                { deferPersist: true },
+                                                            )
+                                                        }
+                                                        className="accent-[var(--accent)]"
+                                                    />
+                                                </label>
+                                            </div>
+
+                                            <div className="flex flex-col gap-2 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-subtle)] px-3 py-2.5">
+                                                <label className="flex items-center justify-between gap-3 cursor-pointer">
+                                                    <span className="text-xs font-medium text-[var(--text-primary)]">
+                                                        {t('typo.eyeCareTitle')}
+                                                    </span>
+                                                    <Switch
+                                                        wrapLabel={false}
+                                                        checked={preferences.eyeCareEnabled}
+                                                        data-testid="settings-toggle-eye-care"
+                                                        onChange={e =>
+                                                            void updateReaderPreferences({
+                                                                eyeCareEnabled: e.target.checked,
+                                                            })
+                                                        }
+                                                    />
+                                                </label>
+                                                {preferences.eyeCareEnabled ? (
+                                                    <label className="flex flex-col gap-1 text-xs">
+                                                        <div className="flex justify-between text-[var(--text-secondary)]">
+                                                            <span>{t('typo.eyeCareIntensity')}</span>
+                                                            <span className="font-mono tabular-nums">
+                                                                {Math.round(
+                                                                    preferences.eyeCareIntensity *
+                                                                        100,
+                                                                )}
+                                                                %
+                                                            </span>
+                                                        </div>
+                                                        <Slider
+                                                            nativeAppearance
+                                                            min={0.1}
+                                                            max={0.65}
+                                                            step={0.02}
+                                                            value={preferences.eyeCareIntensity}
+                                                            onChange={e =>
+                                                                void updateReaderPreferences(
+                                                                    {
+                                                                        eyeCareIntensity: Number(
+                                                                            e.target.value,
+                                                                        ),
+                                                                    },
+                                                                    { deferPersist: true },
+                                                                )
+                                                            }
+                                                            className="accent-[var(--accent)]"
+                                                        />
+                                                    </label>
+                                                ) : null}
+                                            </div>
+                                        </div>
+                                    </SettingsCard>
+
+                                    <SettingsCard
+                                        title={t('settings.readingTitle')}
+                                        testId="settings-reading-section"
+                                    >
+                                        <div className="flex flex-col gap-2">
+                                            <span className="text-xs font-medium text-[var(--text-secondary)]">
+                                                {t('typo.mode')}
+                                            </span>
+                                            <Segmented<'paginated' | 'scroll'>
+                                                aria-label={t('typo.mode')}
+                                                value={
+                                                    preferences.paginationMode === 'scroll'
+                                                        ? 'scroll'
+                                                        : 'paginated'
+                                                }
+                                                onChange={mode =>
+                                                    void updateReaderPreferences({
+                                                        paginationMode:
+                                                            mode === 'scroll'
+                                                                ? 'scroll'
+                                                                : preferences.paginationMode ===
+                                                                    'paginated-double'
+                                                                  ? 'paginated-double'
+                                                                  : 'paginated-single',
+                                                    })
+                                                }
+                                                className="w-full"
+                                                options={[
+                                                    {
+                                                        value: 'paginated',
+                                                        label: t('typo.modePaginated'),
+                                                    },
+                                                    { value: 'scroll', label: t('typo.modeScroll') },
+                                                ]}
+                                            />
+                                            {preferences.paginationMode !== 'scroll' ? (
+                                                <label className="flex items-start justify-between gap-3 rounded-xl bg-[var(--bg-canvas)] border border-[var(--border-subtle)] px-3 py-2.5 cursor-pointer">
+                                                    <div className="min-w-0 flex-1">
+                                                        <div className="text-xs font-medium text-[var(--text-primary)]">
+                                                            {t('typo.wideDoubleCol')}
+                                                        </div>
+                                                        <div className="text-[11px] text-[var(--text-muted)] mt-0.5 leading-snug">
+                                                            {t('typo.wideDoubleColHint')}
+                                                        </div>
+                                                    </div>
+                                                    <Switch
+                                                        wrapLabel={false}
+                                                        checked={
+                                                            preferences.paginationMode ===
+                                                            'paginated-double'
+                                                        }
+                                                        data-testid="settings-toggle-wide-double-column"
+                                                        onChange={e =>
+                                                            void updateReaderPreferences({
+                                                                paginationMode: e.target.checked
+                                                                    ? 'paginated-double'
+                                                                    : 'paginated-single',
+                                                            })
+                                                        }
+                                                        className="mt-0.5 shrink-0"
+                                                    />
+                                                </label>
+                                            ) : null}
+                                        </div>
+                                        <div className="pt-2 border-t border-[var(--border-subtle)]">
+                                            <ReaderDisplaySettingsPanel
+                                                preferences={preferences}
+                                                onUpdate={patch => void updateReaderPreferences(patch)}
+                                            />
+                                        </div>
+                                    </SettingsCard>
+                                </>
                             ) : null}
 
                             {/* Category 3: Online Bookstores (Catalog Sources Only) */}
@@ -1806,7 +2055,11 @@ function SettingsModalInner({
                                                                 void handleCommitSyncDeviceName()
                                                             }
                                                             onKeyDown={e => {
-                                                                if (e.key === 'Enter') {
+                                                                if (
+                                                                    e.key === 'Enter' &&
+                                                                    !e.nativeEvent.isComposing &&
+                                                                    e.keyCode !== 229
+                                                                ) {
                                                                     e.currentTarget.blur();
                                                                 }
                                                             }}
@@ -1827,9 +2080,32 @@ function SettingsModalInner({
                                                         : t('settings.neverSynced')}
                                                 </div>
 
-                                                <label className="flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer">
-                                                    <Checkbox
-                                                        nativeAppearance
+                                                {sync.lastError ? (
+                                                    <div
+                                                        role="alert"
+                                                        data-testid="sync-error-banner"
+                                                        className="rounded-lg bg-[var(--danger-soft)] px-3 py-2 text-xs text-[var(--danger)] flex flex-wrap items-center justify-between gap-2"
+                                                    >
+                                                        <span className="min-w-0 flex-1 break-words">
+                                                            {t('settings.syncErrorBanner', {
+                                                                error: sync.lastError,
+                                                            })}
+                                                        </span>
+                                                        <Button
+                                                            size="sm"
+                                                            variant="secondary"
+                                                            disabled={busy || sync.syncing}
+                                                            onClick={() => void handleSyncNow()}
+                                                            data-testid="sync-error-retry-btn"
+                                                        >
+                                                            {t('common.retry')}
+                                                        </Button>
+                                                    </div>
+                                                ) : null}
+
+                                                <label className="flex items-center justify-between gap-2 text-xs text-[var(--text-secondary)] cursor-pointer">
+                                                    <span>{t('settings.autoSync')}</span>
+                                                    <Switch
                                                         wrapLabel={false}
                                                         checked={sync.autoSync}
                                                         onChange={e =>
@@ -1838,7 +2114,6 @@ function SettingsModalInner({
                                                             })
                                                         }
                                                     />
-                                                    {t('settings.autoSync')}
                                                 </label>
 
                                                 <div className="flex items-center gap-2">
@@ -1911,7 +2186,7 @@ function SettingsModalInner({
                                             onChange={e => {
                                                 const file = e.target.files?.[0];
                                                 e.target.value = '';
-                                                void handleImportBackup(file);
+                                                void handleSelectBackupFile(file);
                                             }}
                                         />
                                         <div className="flex flex-wrap items-center gap-2">
@@ -2164,11 +2439,83 @@ function SettingsModalInner({
                     try {
                         await removeBookSource(removeTarget.id);
                         setRemoveTarget(null);
+                    } catch (err) {
+                        pushToast(err instanceof Error ? err.message : 'Disconnect failed', 'error');
                     } finally {
                         setBusy(false);
                     }
                 }}
             />
+
+            <ConfirmDialog
+                open={Boolean(revokeTokenTarget)}
+                title={t('settings.tokenRevokeBtn')}
+                message={t('settings.revokeSessionConfirm', {
+                    device: revokeTokenTarget?.token.device_name ?? '',
+                })}
+                busy={tokenBusy}
+                onCancel={() => setRevokeTokenTarget(null)}
+                onConfirm={async () => {
+                    if (!revokeTokenTarget) return;
+                    const { sourceId, token } = revokeTokenTarget;
+                    await handleRevokePersonalToken(sourceId, token.id);
+                    setRevokeTokenTarget(null);
+                }}
+            />
+
+            <Modal
+                open={Boolean(pendingBackup)}
+                onClose={() => {
+                    if (!busy) setPendingBackup(null);
+                }}
+                busy={busy}
+                title={t('settings.backupPreviewTitle')}
+                testId="backup-preview-modal"
+            >
+                {pendingBackup ? (
+                    <div className="flex flex-col gap-4">
+                        <p className="text-sm text-[var(--text-secondary)] m-0 leading-relaxed">
+                            {t('settings.backupPreviewSummary', {
+                                time: pendingBackup.exportedAt
+                                    ? new Date(pendingBackup.exportedAt).toLocaleString()
+                                    : '—',
+                                collections: pendingBackup.collections,
+                                progress: pendingBackup.progress,
+                                annotations: pendingBackup.annotations,
+                                sessions: pendingBackup.sessions,
+                            })}
+                        </p>
+                        <div className="flex flex-wrap items-center justify-end gap-2">
+                            <Button
+                                size="sm"
+                                variant="ghost"
+                                disabled={busy}
+                                onClick={() => setPendingBackup(null)}
+                            >
+                                {t('common.cancel')}
+                            </Button>
+                            <Button
+                                size="sm"
+                                variant="danger"
+                                disabled={busy}
+                                data-testid="backup-confirm-force-btn"
+                                onClick={() => void handleConfirmImportBackup(true)}
+                            >
+                                {t('settings.backupModeForce')}
+                            </Button>
+                            <Button
+                                size="sm"
+                                variant="primary"
+                                disabled={busy}
+                                data-testid="backup-confirm-merge-btn"
+                                onClick={() => void handleConfirmImportBackup(false)}
+                            >
+                                {t('settings.backupModeMerge')}
+                            </Button>
+                        </div>
+                    </div>
+                ) : null}
+            </Modal>
 
             <ConfirmDialog
                 open={confirmClearCache}

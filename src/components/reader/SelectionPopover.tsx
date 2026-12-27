@@ -1,13 +1,13 @@
-import { useEffect, useRef, useState } from 'react';
-import { useI18n } from '../../i18n/index.ts';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useI18n, type I18nKey } from '../../i18n/index.ts';
 import type { HighlightColor } from '../../types/index.ts';
 import { IconClose } from '../ui/Icons.tsx';
 
-const SWATCHES: Array<{ color: HighlightColor; bg: string; label: string }> = [
-    { color: 'amber', bg: 'var(--hl-amber-solid)', label: 'Amber' },
-    { color: 'sage', bg: 'var(--hl-sage-solid)', label: 'Sage' },
-    { color: 'rose', bg: 'var(--hl-rose-solid)', label: 'Rose' },
-    { color: 'sky', bg: 'var(--hl-sky-solid)', label: 'Sky' },
+const SWATCHES: Array<{ color: HighlightColor; bg: string; labelKey: I18nKey }> = [
+    { color: 'amber', bg: 'var(--hl-amber-solid)', labelKey: 'reader.colorAmber' },
+    { color: 'sage', bg: 'var(--hl-sage-solid)', labelKey: 'reader.colorSage' },
+    { color: 'rose', bg: 'var(--hl-rose-solid)', labelKey: 'reader.colorRose' },
+    { color: 'sky', bg: 'var(--hl-sky-solid)', labelKey: 'reader.colorSky' },
 ];
 
 export function SelectionPopover({
@@ -19,7 +19,7 @@ export function SelectionPopover({
     onSearchQuote,
     onDismiss,
 }: {
-    position: { x: number; y: number } | null;
+    position: { x: number; top: number; bottom: number } | null;
     quote: string;
     onPickColor: (color: HighlightColor) => void;
     onAddNote: () => void;
@@ -29,6 +29,8 @@ export function SelectionPopover({
 }) {
     const { t } = useI18n();
     const [copied, setCopied] = useState(false);
+    const [measuredSize, setMeasuredSize] = useState<{ w: number; h: number }>({ w: 320, h: 46 });
+    const popoverRef = useRef<HTMLDivElement | null>(null);
     const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     useEffect(() => {
@@ -38,7 +40,20 @@ export function SelectionPopover({
                 copyTimerRef.current = null;
             }
         };
-    }, [quote, position?.x, position?.y]);
+    }, [quote, position?.x, position?.top, position?.bottom]);
+
+    useLayoutEffect(() => {
+        const el = popoverRef.current;
+        if (!el || !position || !quote) return;
+        const rect = el.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+            setMeasuredSize(prev =>
+                Math.abs(prev.w - rect.width) > 2 || Math.abs(prev.h - rect.height) > 2
+                    ? { w: Math.ceil(rect.width), h: Math.ceil(rect.height) }
+                    : prev,
+            );
+        }
+    }, [position, quote, copied, onExpandParagraph, onSearchQuote]);
 
     if (!position || !quote) return null;
 
@@ -48,15 +63,21 @@ export function SelectionPopover({
             (typeof window.matchMedia === 'function' &&
                 window.matchMedia('(pointer: coarse)').matches));
 
-    const left =
-        typeof window !== 'undefined'
-            ? Math.max(12, Math.min(Math.max(12, window.innerWidth - 340), position.x - 160))
-            : position.x;
-    const rawTop = position.y > 76 ? position.y - 54 : position.y + 22;
-    const top =
-        typeof window !== 'undefined'
-            ? Math.max(12, Math.min(Math.max(12, window.innerHeight - 68), rawTop))
-            : rawTop;
+    const vw = typeof window !== 'undefined' ? window.innerWidth : 1024;
+    const vh = typeof window !== 'undefined' ? window.innerHeight : 768;
+    const pad = 12;
+    const gap = 10;
+    const popW = Math.min(vw - pad * 2, measuredSize.w);
+    const popH = measuredSize.h;
+    const left = Math.max(pad, Math.min(vw - popW - pad, position.x - popW / 2));
+    const fitsAbove = position.top - popH - gap >= pad;
+    const fitsBelow = position.bottom + popH + gap <= vh - pad;
+    const rawTop = fitsAbove
+        ? position.top - popH - gap
+        : fitsBelow
+          ? position.bottom + gap
+          : Math.max(pad, vh - popH - pad);
+    const top = Math.max(pad, Math.min(vh - popH - pad, rawTop));
 
     const handleCopy = async () => {
         if (copyTimerRef.current) {
@@ -83,7 +104,7 @@ export function SelectionPopover({
                     <button
                         key={swatch.color}
                         type="button"
-                        aria-label={swatch.label}
+                        aria-label={t(swatch.labelKey)}
                         data-testid={`hl-swatch-${swatch.color}`}
                         onClick={() => onPickColor(swatch.color)}
                         className="w-6 h-6 sm:w-5 sm:h-5 rounded-full border border-black/15 hover:scale-110 transition-transform cursor-pointer shrink-0"
@@ -139,7 +160,7 @@ export function SelectionPopover({
         return (
             <div
                 role="toolbar"
-                aria-label="Selection actions"
+                aria-label={t('reader.selectionActions')}
                 data-testid="selection-popover"
                 onMouseDown={e => e.preventDefault()}
                 onTouchStart={e => e.stopPropagation()}
@@ -151,7 +172,7 @@ export function SelectionPopover({
                         type="button"
                         onClick={onDismiss}
                         aria-label={t('common.close')}
-                        className="p-1 rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] cursor-pointer shrink-0"
+                        className="p-1.5 rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] cursor-pointer shrink-0"
                     >
                         <IconClose size={13} />
                     </button>
@@ -165,8 +186,9 @@ export function SelectionPopover({
 
     return (
         <div
+            ref={popoverRef}
             role="toolbar"
-            aria-label="Selection actions"
+            aria-label={t('reader.selectionActions')}
             data-testid="selection-popover"
             style={{ left, top }}
             onMouseDown={e => e.preventDefault()}

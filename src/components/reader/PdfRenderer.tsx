@@ -32,19 +32,18 @@ import { IconChevronLeft, IconChevronRight, IconSunMoon } from '../ui/Icons.tsx'
 import { Select } from '../ui/Select.tsx';
 import type { ReaderPageMetrics, RendererHandle } from './TxtRenderer.tsx';
 
-type ZoomMode = 'fit-width' | 0.75 | 1 | 1.25 | 1.5 | 2;
-
-const ZOOM_OPTIONS: Array<{ value: ZoomMode; label: string }> = [
-    { value: 'fit-width', label: 'Fit' },
-    { value: 0.75, label: '75%' },
-    { value: 1, label: '100%' },
-    { value: 1.25, label: '125%' },
-    { value: 1.5, label: '150%' },
-    { value: 2, label: '200%' },
-];
+type ZoomMode = 'fit-width' | 'fit-height' | 0.75 | 1 | 1.25 | 1.5 | 2;
 
 function isValidZoomMode(val: unknown): val is ZoomMode {
-    return val === 'fit-width' || val === 0.75 || val === 1 || val === 1.25 || val === 1.5 || val === 2;
+    return (
+        val === 'fit-width' ||
+        val === 'fit-height' ||
+        val === 0.75 ||
+        val === 1 ||
+        val === 1.25 ||
+        val === 1.5 ||
+        val === 2
+    );
 }
 
 interface RawOutlineNode {
@@ -144,6 +143,7 @@ function PdfPageCanvas({
 
     useEffect(() => {
         let cancelled = false;
+        let loadedPage: Awaited<ReturnType<PDFDocumentProxy['getPage']>> | null = null;
         let renderTask: { cancel: () => void; promise: Promise<void> } | null = null;
         let textLayer: TextLayer | null = null;
 
@@ -154,7 +154,15 @@ function PdfPageCanvas({
                 if (cancelled) return;
 
                 const page = await pdf.getPage(pageIndex + 1);
-                if (cancelled) return;
+                loadedPage = page;
+                if (cancelled) {
+                    try {
+                        page.cleanup();
+                    } catch {
+                        // ignore cleanup race
+                    }
+                    return;
+                }
                 const baseVp = page.getViewport({ scale: 1 });
                 onPageMetricsRef.current(pageIndex, baseVp.width || 595, baseVp.height || 842);
 
@@ -171,7 +179,9 @@ function PdfPageCanvas({
                 // Clear stale previous page's text layer immediately before starting the new render
                 textLayerEl.replaceChildren();
 
-                const MAX_PDF_CANVAS_PIXELS = 10_000_000;
+                const isMobileViewport =
+                    typeof window !== 'undefined' && window.innerWidth < 768;
+                const MAX_PDF_CANVAS_PIXELS = isMobileViewport ? 4_000_000 : 10_000_000;
                 const rawDpr = Math.min(3, window.devicePixelRatio || 1);
                 const areaAtRawDpr = viewport.width * viewport.height * rawDpr * rawDpr;
                 const dpr =
@@ -241,10 +251,18 @@ function PdfPageCanvas({
                 canvasAtMount.width = 0;
                 canvasAtMount.height = 0;
             }
+            if (loadedPage) {
+                try {
+                    loadedPage.cleanup();
+                } catch {
+                    // ignore cleanup race
+                }
+                loadedPage = null;
+            }
         };
     }, [pdf, pageIndex, scale]);
 
-    const handleSelectionCheck = () => {
+    const handleSelectionCheck = useCallback(() => {
         const pageEl = pageWrapRef.current;
         if (!pageEl) return;
         const selection = window.getSelection();
@@ -310,7 +328,20 @@ function PdfPageCanvas({
                 pdfRects,
             },
         });
-    };
+    }, [numPages, onTextSelection, pageIndex]);
+
+    useEffect(() => {
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const onSelectionChange = () => {
+            if (timer) clearTimeout(timer);
+            timer = setTimeout(() => handleSelectionCheck(), 100);
+        };
+        document.addEventListener('selectionchange', onSelectionChange);
+        return () => {
+            document.removeEventListener('selectionchange', onSelectionChange);
+            if (timer) clearTimeout(timer);
+        };
+    }, [handleSelectionCheck]);
 
     const boxWidth = actualSize?.width ?? Math.floor(widthPx);
     const boxHeight = actualSize?.height ?? Math.floor(heightPx);
@@ -379,6 +410,7 @@ export const PdfRenderer = forwardRef<
         annotations: AnnotationRecord[];
         preferences: ReaderPreferences;
         chromeVisible?: boolean;
+        hasRemoteOffer?: boolean;
         extractTextRequested?: boolean;
         onOutlineLoaded: (toc: TocItem[]) => void;
         onPageTextsLoaded: (texts: string[]) => void;
@@ -398,6 +430,7 @@ export const PdfRenderer = forwardRef<
         annotations,
         preferences,
         chromeVisible = true,
+        hasRemoteOffer = false,
         extractTextRequested = false,
         onOutlineLoaded,
         onPageTextsLoaded,
@@ -419,6 +452,9 @@ export const PdfRenderer = forwardRef<
     const [zoomMode, setZoomMode] = useState<ZoomMode>('fit-width');
     const [followTheme, setFollowTheme] = useState(true);
     const [containerWidth, setContainerWidth] = useState(860);
+    const [containerHeight, setContainerHeight] = useState(720);
+    const [editingPageJump, setEditingPageJump] = useState(false);
+    const [pageJumpDraft, setPageJumpDraft] = useState('');
     const [currentPage, setCurrentPage] = useState(Math.max(0, currentLocator?.chapterIndex ?? 0));
     const textExtractedDocRef = useRef<PDFDocumentProxy | null>(null);
 
@@ -559,6 +595,7 @@ export const PdfRenderer = forwardRef<
 
         void (async () => {
             const pageTexts: string[] = new Array(pdfDoc.numPages).fill('');
+            let lastFlushAt = performance.now();
             for (let p = 1; p <= pdfDoc.numPages; p++) {
                 if (cancelled) return;
                 try {
@@ -573,7 +610,9 @@ export const PdfRenderer = forwardRef<
                 } catch {
                     pageTexts[p - 1] = '';
                 }
-                if (p % 12 === 0) {
+                const now = performance.now();
+                if (p % 15 === 0 || now - lastFlushAt >= 800) {
+                    lastFlushAt = now;
                     if (!cancelled) {
                         callbacksRef.current.onPageTextsLoaded([...pageTexts]);
                     }
@@ -591,11 +630,14 @@ export const PdfRenderer = forwardRef<
         };
     }, [extractTextRequested, pdfDoc]);
 
-    // Observe container width for responsive fit-width / dual spread once stage mounts
+    // Observe container dimensions for responsive fit-width / fit-height / dual spread once stage mounts
     useEffect(() => {
         const el = stageRef.current;
         if (!el) return;
-        const update = () => setContainerWidth(Math.max(280, el.clientWidth));
+        const update = () => {
+            setContainerWidth(Math.max(280, el.clientWidth));
+            setContainerHeight(Math.max(280, el.clientHeight));
+        };
         update();
         const ro = new ResizeObserver(update);
         ro.observe(el);
@@ -620,6 +662,11 @@ export const PdfRenderer = forwardRef<
 
     const scaleForPage = useCallback(
         (pageIdx: number): number => {
+            if (zoomMode === 'fit-height') {
+                const dims = pageSizes[pageIdx] ?? basePageSize;
+                const availableHeight = Math.max(220, containerHeight - 36);
+                return Math.min(2.2, Math.max(0.4, availableHeight / Math.max(1, dims.height)));
+            }
             if (zoomMode !== 'fit-width') return zoomMode;
             const dims = pageSizes[pageIdx] ?? basePageSize;
             const horizPad = isDouble ? 72 : 48;
@@ -628,7 +675,7 @@ export const PdfRenderer = forwardRef<
                 : Math.max(240, containerWidth - horizPad);
             return Math.min(2.2, Math.max(0.45, availableWidth / Math.max(1, dims.width)));
         },
-        [zoomMode, pageSizes, basePageSize, isDouble, containerWidth],
+        [zoomMode, pageSizes, basePageSize, isDouble, containerWidth, containerHeight],
     );
 
     const dimensionsForPage = useCallback(
@@ -822,19 +869,81 @@ export const PdfRenderer = forwardRef<
             {/* Floating PDF zoom & page pill (auto-hides in Zen immersive mode with zero reflow!) */}
             <div
                 aria-hidden={!chromeVisible}
+                inert={!chromeVisible || undefined}
                 data-testid="pdf-zoom-bar"
-                className={`absolute top-[calc(3.4rem+var(--reader-header-safe-top,0px))] right-3 sm:right-5 z-20 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/92 backdrop-blur-md shadow-[var(--shadow-card)] px-3 py-1.5 flex items-center gap-2.5 text-xs transition-all duration-200 ease-out ${
+                className={`absolute ${
+                    hasRemoteOffer
+                        ? 'top-[calc(6.2rem+var(--reader-header-safe-top,0px))]'
+                        : 'top-[calc(3.4rem+var(--reader-header-safe-top,0px))]'
+                } right-3 sm:right-5 z-20 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/92 backdrop-blur-md shadow-[var(--shadow-card)] px-3 py-1.5 flex items-center gap-2.5 text-xs transition-all duration-200 ease-out ${
                     chromeVisible
                         ? 'opacity-100 translate-y-0 pointer-events-auto'
                         : 'opacity-0 -translate-y-2 pointer-events-none'
                 }`}
             >
-                <span className="text-[var(--text-muted)] font-mono tabular-nums">
-                    {t('reader.pdfPage', {
-                        page: currentPage + 1,
-                        total: numPages,
-                    })}
-                </span>
+                {editingPageJump ? (
+                    <form
+                        onSubmit={e => {
+                            e.preventDefault();
+                            const trimmed = pageJumpDraft.trim();
+                            if (trimmed !== '') {
+                                const target = Math.floor(Number(trimmed)) - 1;
+                                if (Number.isFinite(target) && numPages > 0) {
+                                    const clamped = Math.min(Math.max(0, target), numPages - 1);
+                                    setCurrentPage(clamped);
+                                    emitPageProgress(clamped);
+                                    if (isScroll) {
+                                        scrollSlotRefs.current[clamped]?.scrollIntoView({
+                                            behavior: 'auto',
+                                            block: 'start',
+                                        });
+                                    }
+                                }
+                            }
+                            setEditingPageJump(false);
+                        }}
+                        className="inline-flex items-center gap-1"
+                    >
+                        <input
+                            type="number"
+                            min={1}
+                            max={Math.max(1, numPages)}
+                            autoFocus
+                            value={pageJumpDraft}
+                            aria-label={t('reader.pdfJumpPage')}
+                            data-testid="pdf-page-jump-input"
+                            onChange={e => setPageJumpDraft(e.target.value)}
+                            onBlur={() => setEditingPageJump(false)}
+                            onKeyDown={e => {
+                                if (e.key === 'Escape') {
+                                    e.stopPropagation();
+                                    setEditingPageJump(false);
+                                }
+                            }}
+                            className="w-14 h-6 px-1.5 rounded-md border border-[var(--accent)] bg-[var(--bg-canvas)] text-xs font-mono tabular-nums text-[var(--text-primary)]"
+                        />
+                        <span className="text-[var(--text-muted)] font-mono tabular-nums">
+                            / {numPages}
+                        </span>
+                    </form>
+                ) : (
+                    <button
+                        type="button"
+                        onClick={e => {
+                            e.stopPropagation();
+                            setPageJumpDraft(String(currentPage + 1));
+                            setEditingPageJump(true);
+                        }}
+                        title={t('reader.pdfJumpPage')}
+                        data-testid="pdf-page-jump-btn"
+                        className="px-1.5 py-0.5 rounded-md text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-elevated)] font-mono tabular-nums cursor-pointer transition-colors"
+                    >
+                        {t('reader.pdfPage', {
+                            page: currentPage + 1,
+                            total: numPages,
+                        })}
+                    </button>
+                )}
                 <div className="flex items-center gap-1.5">
                     <button
                         type="button"
@@ -866,14 +975,21 @@ export const PdfRenderer = forwardRef<
                         value={String(zoomMode)}
                         onChange={val => {
                             handleZoomChange(
-                                val === 'fit-width' ? 'fit-width' : (Number(val) as ZoomMode),
+                                val === 'fit-width' || val === 'fit-height'
+                                    ? val
+                                    : (Number(val) as ZoomMode),
                             );
                         }}
-                        options={ZOOM_OPTIONS.map(opt => ({
-                            value: String(opt.value),
-                            label: opt.label,
-                        }))}
-                        className="w-24 bg-[var(--bg-elevated)]"
+                        options={[
+                            { value: 'fit-width', label: t('reader.pdfFitWidth') },
+                            { value: 'fit-height', label: t('reader.pdfFitHeight') },
+                            { value: '0.75', label: '75%' },
+                            { value: '1', label: '100%' },
+                            { value: '1.25', label: '125%' },
+                            { value: '1.5', label: '150%' },
+                            { value: '2', label: '200%' },
+                        ]}
+                        className="w-28 bg-[var(--bg-elevated)]"
                     />
                 </div>
             </div>
@@ -988,30 +1104,34 @@ export const PdfRenderer = forwardRef<
                             />
                         ) : null}
 
-                        <button
-                            type="button"
-                            disabled={spreadLeft <= 0}
-                            onClick={e => {
-                                e.stopPropagation();
-                                stepPage(-1);
-                            }}
-                            aria-label={t('reader.prevPage')}
-                            className="hidden sm:flex fixed left-3 top-1/2 -translate-y-1/2 w-10 h-14 rounded-xl bg-[var(--bg-surface)]/85 border border-[var(--border-subtle)] shadow-[var(--shadow-card)] items-center justify-center text-[var(--text-primary)] disabled:opacity-25 hover:bg-[var(--bg-surface)] cursor-pointer z-30"
-                        >
-                            <IconChevronLeft size={18} />
-                        </button>
-                        <button
-                            type="button"
-                            disabled={(spreadRight ?? spreadLeft) >= numPages - 1}
-                            onClick={e => {
-                                e.stopPropagation();
-                                stepPage(1);
-                            }}
-                            aria-label={t('reader.nextPage')}
-                            className="hidden sm:flex fixed right-3 top-1/2 -translate-y-1/2 w-10 h-14 rounded-xl bg-[var(--bg-surface)]/85 border border-[var(--border-subtle)] shadow-[var(--shadow-card)] items-center justify-center text-[var(--text-primary)] disabled:opacity-25 hover:bg-[var(--bg-surface)] cursor-pointer z-30"
-                        >
-                            <IconChevronRight size={18} />
-                        </button>
+                        {chromeVisible ? (
+                            <>
+                                <button
+                                    type="button"
+                                    disabled={spreadLeft <= 0}
+                                    onClick={e => {
+                                        e.stopPropagation();
+                                        stepPage(-1);
+                                    }}
+                                    aria-label={t('reader.prevPage')}
+                                    className="hidden sm:flex fixed left-3 top-1/2 -translate-y-1/2 w-10 h-14 rounded-xl bg-[var(--bg-surface)]/85 border border-[var(--border-subtle)] shadow-[var(--shadow-card)] items-center justify-center text-[var(--text-primary)] disabled:opacity-25 hover:bg-[var(--bg-surface)] cursor-pointer z-30"
+                                >
+                                    <IconChevronLeft size={18} />
+                                </button>
+                                <button
+                                    type="button"
+                                    disabled={(spreadRight ?? spreadLeft) >= numPages - 1}
+                                    onClick={e => {
+                                        e.stopPropagation();
+                                        stepPage(1);
+                                    }}
+                                    aria-label={t('reader.nextPage')}
+                                    className="hidden sm:flex fixed right-3 top-1/2 -translate-y-1/2 w-10 h-14 rounded-xl bg-[var(--bg-surface)]/85 border border-[var(--border-subtle)] shadow-[var(--shadow-card)] items-center justify-center text-[var(--text-primary)] disabled:opacity-25 hover:bg-[var(--bg-surface)] cursor-pointer z-30"
+                                >
+                                    <IconChevronRight size={18} />
+                                </button>
+                            </>
+                        ) : null}
                     </div>
                 )}
             </div>

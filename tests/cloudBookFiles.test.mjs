@@ -7,7 +7,8 @@ import { loadAllSourceCredentials, saveSourceCredential } from '../src/providers
 import { disconnectGoogleDriveAccount, loadCloudSyncOverview, runGoogleDriveSyncNow, runWebDavSyncNow, saveAndTestWebDavConfig } from '../src/providers/cloud/cloudSyncManager.ts';
 import { importBytesAsBook } from '../src/services/bookImporter.ts';
 import { resetDbHandleForTests } from '../src/storage/db.ts';
-import { deleteKv, getKv, listBookMetas, setKv } from '../src/storage/repositories.ts';
+import { exportLocalBackupSnapshot } from '../src/services/localBackup.ts';
+import { deleteKv, getKv, listAllAnnotations, listBookMetas, putAnnotation, setKv } from '../src/storage/repositories.ts';
 
 const config = { url: 'https://example.test/cloud/', username: '', syncBookFiles: true };
 const bytes = new TextEncoder().encode('# Heading\n\nHello.\n');
@@ -279,7 +280,9 @@ test('an in-flight WebDAV sync cannot resurrect or replace settings changed in a
     for (replacement of [undefined, { ...config, url: 'https://example.test/other/', lastSyncAt: 101 }]) {
         await emptyLibrary();
         await setKv(key, { ...config, lastSyncAt: 100 });
-        await runWebDavSyncNow();
+        const initialWrites = cloud.writes.length;
+        await assert.rejects(runWebDavSyncNow(), /connection changed/i);
+        assert.deepEqual(cloud.writes.slice(initialWrites), ['sync-state-v1.json']);
         assert.deepEqual(await getKv(key), replacement);
     }
 });
@@ -343,3 +346,66 @@ test('changing WebDAV accounts clears an obsolete saved password', async t => {
     assert.equal((await loadCloudSyncOverview()).webdav.hasPassword, false);
     assert.equal((await loadAllSourceCredentials()).credentials.has('__cloud_webdav__'), false);
 });
+
+for (const provider of ['webdav', 'gdrive']) {
+    test(provider + ' never overwrites a damaged remote snapshot with a partial merge', async () => {
+        await emptyLibrary();
+        const cloud = mockCloud(provider);
+        const locator = {chapterIndex: 0, blockIndex: 1, charOffset: 0, blockProgress: 0, percentage: 0.1};
+        const note = {
+            id: 'note', bookId: 'b', kind: 'bookmark', color: null, locator,
+            createdAt: 10, updatedAt: 20, deletedAt: null, quote: 'quote', note: 'keep me', dirty: true,
+        };
+        await putAnnotation(note);
+        const snapshot = await exportLocalBackupSnapshot();
+        const originalNotes = await listAllAnnotations();
+        const incompleteNotes = Object.keys(snapshot.annotations[0]).filter(key => key !== 'color').map(key => ({
+            annotations: [{...snapshot.annotations[0], updatedAt: 30, [key]: undefined}],
+        }));
+        for (const bad of [{annotations: [{id: 'note', bookId: 'b', locator}]}, ...incompleteNotes,
+            {annotations: [{id: 'note', note: 'missing locator'}]}, {reading_progress: {}},
+            {reading_progress: [{bookId: 'b', locator}]}, {preferences: {fontSize: 42}},
+            {collections: [{id: 'c', name: 'no timestamp'}]},
+            {reading_sessions: [{id:'s',bookId:'b',dateKey:'2025-01-01',durationSec:60}]},
+            {book_states: [{book_key:'b',reading_status:'unread',collection_ids:[]}]},
+            {preferences: {updatedAt: 140}}, {preferences: {unknownPreference: true, updatedAt: 140}},
+            ...[0, 1.5, 86401].map(durationSec => ({ reading_sessions: [{
+                id: 'session', bookId: 'b', dateKey: '2026-01-01', durationSec, startedAt: 1, endedAt: 20, deviceId: 'device',
+            }] })),
+            {preferences: {customCss: [], updatedAt: 100}}, {preferences: {fontFamily: 42}},
+            {book_states: [{book_key: 'a', reading_status: ['reading']}]},
+            {book_states: [{book_key: 'a'}]}, {reading_sessions: [null]}, {collections: [{id:'missing-name'}]},
+            {annotations: [{id: 'a', bookId: 'b', kind: 'bookmark', note: 'text', updatedAt: 4, locator: {}}]},
+            {collections: [{id:'same', name:'a', updatedAt:1}, {id:'same', name:'b', updatedAt:1}]}]) {
+            const original = JSON.stringify({...snapshot, ...bad});
+            cloud.files.set('sync-state-v1.json', original);
+            await assert.rejects(cloud.sync());
+            assert.equal(cloud.files.get('sync-state-v1.json'), original);
+            assert.deepEqual(await listAllAnnotations(), originalNotes);
+            assert.deepEqual(cloud.writes, []);
+        }
+    });
+}
+
+for (const provider of ['webdav', 'gdrive']) {
+    test(provider + ' merges older partial preference formats without resetting local settings', async () => {
+        await emptyLibrary();
+        const cloud = mockCloud(provider);
+        const prefs = { theme: 'dark', readerTheme: 'oled', locale: 'en', customCss: 'p{color:red}', updatedAt: 10 };
+        await setKv('reader_preferences', prefs);
+        const snapshot = await exportLocalBackupSnapshot();
+        cloud.files.set('sync-state-v1.json', JSON.stringify({
+            ...snapshot, preferences: { fontSize: 28, updatedAt: 20 },
+        }));
+        await cloud.sync();
+        const local = await getKv('reader_preferences');
+        const remote = JSON.parse(text(cloud.files.get('sync-state-v1.json'))).preferences;
+        for (const row of [local, remote]) {
+            assert.equal(row.fontSize, 28);
+            assert.equal(row.theme, prefs.theme);
+            assert.equal(row.readerTheme, prefs.readerTheme);
+            assert.equal(row.locale, prefs.locale);
+            assert.equal(row.customCss, prefs.customCss);
+        }
+    });
+}

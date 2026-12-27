@@ -90,7 +90,7 @@ export function Select<T extends string = string>({
                 setOpen(false);
                 return;
             }
-            const estimatedHeight = Math.min(280, options.length * 40 + 16);
+            const estimatedHeight = Math.min(280, options.length * 44 + 16);
             const spaceBelow = vh - rect.bottom - 12;
             const spaceAbove = rect.top - 12;
             const placeAbove = spaceBelow < estimatedHeight && spaceAbove > spaceBelow;
@@ -240,10 +240,10 @@ export function Select<T extends string = string>({
                           {coords.bottomSheet ? (
                               <div
                                   ref={panelRef}
-                                  id={listboxId}
-                                  role="listbox"
-                                  aria-label={ariaLabel}
-                                  data-testid={testId ? `${testId}-listbox` : undefined}
+                                  role="dialog"
+                                  aria-modal="true"
+                                  data-select-sheet="true"
+                                  aria-label={ariaLabel || placeholder}
                                   className="w-full rounded-t-2xl bg-[var(--bg-surface)] border-t border-[var(--border-subtle)] shadow-[var(--shadow-float)] pb-[calc(0.75rem+var(--overlay-safe-bottom))] overflow-hidden"
                               >
                                   <div className="flex items-center justify-between px-4 py-3 border-b border-[var(--border-subtle)]">
@@ -254,12 +254,16 @@ export function Select<T extends string = string>({
                                           type="button"
                                           onClick={() => dismiss()}
                                           aria-label={t('common.close')}
-                                          className="p-1 rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] cursor-pointer"
+                                          className="p-2 -mr-1 rounded-lg text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] cursor-pointer"
                                       >
                                           <IconClose size={15} />
                                       </button>
                                   </div>
                                   <div
+                                      id={listboxId}
+                                      role="listbox"
+                                      aria-label={ariaLabel}
+                                      data-testid={testId ? `${testId}-listbox` : undefined}
                                       className="overflow-y-auto p-2 flex flex-col gap-0.5"
                                       style={{ maxHeight: coords.maxHeight }}
                                   >

@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 
 PACKAGES = ('omnireader',)
 PKG_FILENAME_RE = re.compile(r'^(?P<name>.+)-[^-]+-[^-]+-[^-]+\.pkg\.tar(?:\.[A-Za-z0-9]+)?$')
@@ -335,6 +336,58 @@ def render_index_html(
 '''
 
 
+def read_pacman_index(path: Path) -> dict[str, dict[str, bytes]]:
+    """Read records without unpacking any paths from a shared repository."""
+    entries: dict[str, dict[str, bytes]] = {}
+    with tarfile.open(path, 'r:*') as archive:
+        for member in archive:
+            if member.isdir():
+                continue
+            directory, _, field = member.name.rpartition('/')
+            if not directory or not member.isfile() or field not in {'desc', 'files', 'depends'}:
+                raise ValueError(f'Unexpected Pacman index member: {member.name}')
+            entry = entries.setdefault(directory, {})
+            if field in entry:
+                raise ValueError(f'Duplicate index member: {member.name}')
+            stream = archive.extractfile(member)
+            if stream is None:
+                raise ValueError(f'Unreadable index member: {member.name}')
+            entry[field] = stream.read()
+    return entries
+
+
+def check_site_update(
+    previous: Path | None, current: Path, repo_name: str, packages: list[Path], incoming: Path,
+) -> None:
+    expected = {pkg.name: sha256_file(pkg) for pkg in packages}
+    for suffix in ('db', 'files'):
+        name = f'{repo_name}.{suffix}'
+        records = read_pacman_index(current / name)
+        indexed = {}
+        for key, record in records.items():
+            fields = record['desc'].decode().splitlines()
+            filename = fields[fields.index('%FILENAME%') + 1]
+            package = fields[fields.index('%NAME%') + 1]
+            version = fields[fields.index('%VERSION%') + 1]
+            if package != parse_arch_pkgname(filename) or key != f'{package}-{version}' or filename in indexed:
+                raise RuntimeError(f'Inconsistent package identity in {name}: {key}')
+            indexed[filename] = fields[fields.index('%SHA256SUM%') + 1]
+        if indexed != expected:
+            raise RuntimeError(f'{name} does not match the merged package set')
+        if previous is None or not previous.is_dir():
+            continue
+        for key, record in read_pacman_index(previous / name).items():
+            fields = record['desc'].decode().splitlines()
+            if fields[fields.index('%NAME%') + 1] == 'omnireader':
+                version = fields[fields.index('%VERSION%') + 1]
+                incoming_version = incoming.name.removeprefix('omnireader-').rsplit('-', 1)[0]
+                if int(subprocess.check_output(['vercmp', incoming_version, version])) < 0:
+                    raise RuntimeError(f'Refusing OmniReader downgrade from {version} to {incoming_version}')
+                continue
+            if records.get(key) != record:
+                raise RuntimeError(f'Refusing to change unrelated package {key} in {name}')
+
+
 def build_site(
     *,
     pkg_dir: Path,
@@ -342,7 +395,7 @@ def build_site(
     arch: str = 'x86_64',
     repo_name: str = 'crackrammer',
     pages_url: str = 'https://crackrammer.github.io/arch-repo',
-    version: str = '2.1.4',
+    version: str = '2.2.0',
     commit: str = '',
     gpg_key_id: str = '',
     gpg_fingerprint: str = '',
@@ -359,6 +412,9 @@ def build_site(
     repo_arch_dir = site_dir / 'arch' / arch
     repo_arch_dir.mkdir(parents=True, exist_ok=True)
 
+    expected_name = rf'omnireader-{re.escape(version)}-[0-9]+(?:\.[0-9]+)?-{re.escape(arch)}\.pkg\.tar\.zst'
+    if len(new_pkgs) != 1 or not re.fullmatch(expected_name, new_pkgs[0].name) or new_pkgs[0].is_symlink():
+        raise ValueError('Expected exactly one matching OmniReader package')
     new_pkgnames = {parse_arch_pkgname(p.name) for p in new_pkgs}
     retained_pkgs: list[Path] = []
     if existing_site_dir is not None:
@@ -394,7 +450,27 @@ def build_site(
             shutil.copy2(sig, repo_arch_dir / sig.name)
     copied_pkgs = sorted(copied_pkgs, key=lambda p: p.name)
 
+    existing_was_signed = False
+    if existing_site_dir is not None:
+        existing_arch_dir = existing_site_dir / 'arch' / arch
+        existing_was_signed = (
+            (existing_site_dir / f'{repo_name}.gpg').is_file()
+            or (existing_arch_dir / f'{repo_name}.db.sig').is_file()
+            or (existing_arch_dir / f'{repo_name}.db.tar.gz.sig').is_file()
+            or (existing_arch_dir / f'{repo_name}.files.sig').is_file()
+            or (existing_arch_dir / f'{repo_name}.files.tar.gz.sig').is_file()
+        )
+
     signed = bool(gpg_key_id)
+    if existing_was_signed and not signed:
+        raise RuntimeError(
+            f'Existing Pacman repository at {existing_site_dir} is GPG-signed, '
+            f'but no GPG signing key was provided; refusing to downgrade to an unsigned repository.'
+        )
+
+    if signed and not new_pkgs[0].with_name(new_pkgs[0].name + '.sig').is_file():
+        raise RuntimeError('A signed repository requires a detached signature for the incoming package')
+
     db_path = repo_arch_dir / f'{repo_name}.db.tar.gz'
     if not skip_repo_add:
         cmd = ['repo-add']
@@ -406,11 +482,19 @@ def build_site(
 
     replaced_symlinks = dereference_repo_symlinks(repo_arch_dir)
 
+    if not skip_repo_add:
+        prior = existing_site_dir / 'arch' / arch if existing_site_dir else None
+        check_site_update(prior, repo_arch_dir, repo_name, copied_pkgs, new_pkgs[0])
+
     if signed and not skip_repo_add:
         pub = subprocess.check_output(['gpg', '--armor', '--export', gpg_key_id])
         if not pub.strip():
             raise RuntimeError(f'Failed to export public GPG key for {gpg_key_id}')
         (site_dir / f'{repo_name}.gpg').write_bytes(pub)
+        for required_sig in (f'{repo_name}.db.sig', f'{repo_name}.files.sig'):
+            sig_path = repo_arch_dir / required_sig
+            if not sig_path.is_file() or sig_path.is_symlink():
+                raise RuntimeError(f'Expected dereferenced GPG signature missing: {sig_path}')
 
     package_meta: list[dict[str, str]] = []
     checksum_lines: list[str] = []
@@ -468,7 +552,7 @@ def main(argv: list[str] | None = None) -> int:
     p_site.add_argument('--arch', default='x86_64')
     p_site.add_argument('--repo-name', default='crackrammer')
     p_site.add_argument('--pages-url', default='https://crackrammer.github.io/arch-repo')
-    p_site.add_argument('--version', default='2.1.4')
+    p_site.add_argument('--version', default='2.2.0')
     p_site.add_argument('--commit', default='')
     p_site.add_argument('--gpg-key-id', default='')
     p_site.add_argument('--gpg-fingerprint', default='')

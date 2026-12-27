@@ -37,6 +37,7 @@ class MainActivity : TauriActivity() {
   private var lastSafeLeftCssPx: Int = 0
   private var lastSafeRightCssPx: Int = 0
   private var lastVolumeDispatchMs: Long = 0L
+  @Volatile private var isTrustedOrigin: Boolean = false
   private val mainHandler = Handler(Looper.getMainLooper())
 
   private fun isTrustedAppOrigin(rawUrl: String?): Boolean {
@@ -56,24 +57,21 @@ class MainActivity : TauriActivity() {
     return false
   }
 
-  private fun isWebViewOnTrustedOriginSync(): Boolean {
+  private fun refreshTrustedOriginOnMainThread(): Boolean {
+    val trusted = isTrustedAppOrigin(readerWebView?.url)
+    isTrustedOrigin = trusted
+    return trusted
+  }
+
+  private fun isWebViewOnTrustedOriginFast(): Boolean {
     if (Looper.myLooper() == Looper.getMainLooper()) {
-      return isTrustedAppOrigin(readerWebView?.url)
+      return refreshTrustedOriginOnMainThread()
     }
-    val trusted = java.util.concurrent.atomic.AtomicBoolean(false)
-    val latch = java.util.concurrent.CountDownLatch(1)
-    mainHandler.post {
-      try {
-        trusted.set(isTrustedAppOrigin(readerWebView?.url))
-      } finally {
-        latch.countDown()
-      }
-    }
-    return try {
-      latch.await(150L, java.util.concurrent.TimeUnit.MILLISECONDS) && trusted.get()
-    } catch (_: InterruptedException) {
-      false
-    }
+    // Navigation guard blocks all non-trusted top-level origins at the WebView boundary;
+    // refresh the cached flag asynchronously so @JavascriptInterface reads never stall the JS thread.
+    val cached = isTrustedOrigin
+    mainHandler.post { refreshTrustedOriginOnMainThread() }
+    return cached
   }
 
   private inner class AndroidBridge {
@@ -81,7 +79,7 @@ class MainActivity : TauriActivity() {
     fun setSystemBarTheme(theme: String?) {
       val normalized = theme?.trim()?.lowercase()?.ifEmpty { "light" } ?: "light"
       mainHandler.post {
-        if (!isTrustedAppOrigin(readerWebView?.url)) return@post
+        if (!refreshTrustedOriginOnMainThread()) return@post
         applySystemBarTheme(normalized)
       }
     }
@@ -89,7 +87,7 @@ class MainActivity : TauriActivity() {
     @JavascriptInterface
     fun setReaderActive(active: Boolean) {
       mainHandler.post {
-        if (!isTrustedAppOrigin(readerWebView?.url)) return@post
+        if (!refreshTrustedOriginOnMainThread()) return@post
         readerActive = active
         if (!active) {
           applyScreenBrightness(-1f)
@@ -104,7 +102,7 @@ class MainActivity : TauriActivity() {
     @JavascriptInterface
     fun setVolumeKeyPaging(enabled: Boolean) {
       mainHandler.post {
-        if (!isTrustedAppOrigin(readerWebView?.url)) return@post
+        if (!refreshTrustedOriginOnMainThread()) return@post
         volumeKeyPagingEnabled = enabled
       }
     }
@@ -112,7 +110,7 @@ class MainActivity : TauriActivity() {
     @JavascriptInterface
     fun setScreenBrightness(level: Float) {
       mainHandler.post {
-        if (!isTrustedAppOrigin(readerWebView?.url)) return@post
+        if (!refreshTrustedOriginOnMainThread()) return@post
         applyScreenBrightness(level)
       }
     }
@@ -120,7 +118,7 @@ class MainActivity : TauriActivity() {
     @JavascriptInterface
     fun setSystemStatusBarVisible(visible: Boolean) {
       mainHandler.post {
-        if (!isTrustedAppOrigin(readerWebView?.url)) return@post
+        if (!refreshTrustedOriginOnMainThread()) return@post
         applySystemStatusBarVisible(visible)
       }
     }
@@ -128,14 +126,14 @@ class MainActivity : TauriActivity() {
     @JavascriptInterface
     fun setSuppressSystemSelectionMenu(suppress: Boolean) {
       mainHandler.post {
-        if (!isTrustedAppOrigin(readerWebView?.url)) return@post
+        if (!refreshTrustedOriginOnMainThread()) return@post
         suppressSystemSelectionMenu = suppress
       }
     }
 
     @JavascriptInterface
     fun getBatteryInfo(): String {
-      if (!isWebViewOnTrustedOriginSync()) return ""
+      if (!isWebViewOnTrustedOriginFast()) return ""
       return try {
         val intent = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val rawLevel = intent?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
@@ -454,9 +452,13 @@ class MainActivity : TauriActivity() {
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
     readerWebView = webView
+    isTrustedOrigin = isTrustedAppOrigin(webView.url)
     webView.addJavascriptInterface(AndroidBridge(), "OmniReaderAndroid")
     syncWebViewSafeAreaVars(webView)
-    mainHandler.postDelayed({ readerWebView?.let { syncWebViewSafeAreaVars(it) } }, 400L)
+    mainHandler.postDelayed({
+      refreshTrustedOriginOnMainThread()
+      readerWebView?.let { syncWebViewSafeAreaVars(it) }
+    }, 400L)
     pendingOAuthCallbackUri?.let { uri ->
       dispatchOAuthCallback(webView, uri, scheduleReplay = true)
     }
@@ -464,6 +466,7 @@ class MainActivity : TauriActivity() {
 
   override fun onResume() {
     super.onResume()
+    refreshTrustedOriginOnMainThread()
     try {
       readerWebView?.evaluateJavascript(
         "window.dispatchEvent(new Event('omnireader-resume'))", null
@@ -487,6 +490,8 @@ class MainActivity : TauriActivity() {
 
   override fun onDestroy() {
     mainHandler.removeCallbacksAndMessages(null)
+    isTrustedOrigin = false
+    readerWebView?.removeJavascriptInterface("OmniReaderAndroid")
     readerWebView = null
     super.onDestroy()
   }

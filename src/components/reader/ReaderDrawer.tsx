@@ -9,6 +9,7 @@ import {
     navigateReaderTo,
     readerStore,
     removeAnnotationEntry,
+    restoreAnnotationEntry,
     runReaderSearch,
     setReaderDrawerTab,
     type ReaderDrawerTab,
@@ -233,6 +234,29 @@ export function ReaderDrawer({
 }: {
     onEditAnnotation: (annotation: AnnotationRecord) => void;
 }) {
+    const activeDrawerTab = useStore(readerStore, s => s.activeDrawerTab);
+    const isOpen = activeDrawerTab !== null;
+    const [mounted, setMounted] = useState(isOpen);
+
+    if (isOpen && !mounted) {
+        setMounted(true);
+    }
+
+    useEffect(() => {
+        if (isOpen || !mounted) return;
+        const timer = window.setTimeout(() => setMounted(false), 260);
+        return () => window.clearTimeout(timer);
+    }, [isOpen, mounted]);
+
+    if (!mounted) return null;
+    return <ReaderDrawerContent onEditAnnotation={onEditAnnotation} />;
+}
+
+function ReaderDrawerContent({
+    onEditAnnotation,
+}: {
+    onEditAnnotation: (annotation: AnnotationRecord) => void;
+}) {
     const { t, locale } = useI18n();
     const {
         activeBook,
@@ -412,6 +436,10 @@ export function ReaderDrawer({
                       );
             if (outcome === 'copied') {
                 pushToast(t('common.copied'), 'success');
+            } else if (outcome === 'saved') {
+                pushToast(t('common.exported'), 'success');
+            } else if (outcome === 'shared') {
+                pushToast(t('common.shared'), 'success');
             }
         } catch (err) {
             pushToast(err instanceof Error ? err.message : 'Export failed', 'error');
@@ -443,7 +471,11 @@ export function ReaderDrawer({
                 anchor: effectiveAnchor,
             });
         }
-        navigateReaderTo(nextLocator, { recordHistory: false, immediate: true });
+        navigateReaderTo(nextLocator, {
+            recordHistory: true,
+            immediate: true,
+            explicitBlock: !selectedTocId,
+        });
     };
 
     // TOC chapter selection auto-closes by default (configurable in Reading Settings).
@@ -611,9 +643,13 @@ export function ReaderDrawer({
                                         iconOnly
                                         icon={<IconTrash size={14} />}
                                         aria-label={t('common.delete')}
-                                        onClick={() => {
-                                            void removeAnnotationEntry(bm.id);
-                                            pushToast(t('common.delete'), 'info');
+                                        onClick={async () => {
+                                            const deleted = await removeAnnotationEntry(bm.id);
+                                            if (!deleted) return;
+                                            pushToast(t('reader.bookmarkRemoved'), 'info', 5200, {
+                                                label: t('common.undo'),
+                                                onClick: () => restoreAnnotationEntry(deleted),
+                                            });
                                         }}
                                         className="p-1.5 rounded-lg text-[var(--text-muted)] hover:text-[var(--danger)] hover:bg-[var(--danger-soft)] cursor-pointer"
                                     />
@@ -682,7 +718,14 @@ export function ReaderDrawer({
                                             iconOnly
                                             icon={<IconTrash size={13} />}
                                             aria-label={t('common.delete')}
-                                            onClick={() => void removeAnnotationEntry(hl.id)}
+                                            onClick={async () => {
+                                                const deleted = await removeAnnotationEntry(hl.id);
+                                                if (!deleted) return;
+                                                pushToast(t('reader.highlightDeleted'), 'info', 5200, {
+                                                    label: t('common.undo'),
+                                                    onClick: () => restoreAnnotationEntry(deleted),
+                                                });
+                                            }}
                                             className="p-1 rounded-md text-[var(--text-muted)] hover:text-[var(--danger)] cursor-pointer"
                                         />
                                     </div>

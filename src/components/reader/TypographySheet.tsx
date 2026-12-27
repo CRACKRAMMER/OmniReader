@@ -1,4 +1,4 @@
-import { Button as IconButton, Checkbox, Segmented, Slider, Textarea } from '@crackrammer/prism-design-react';
+import { Button as IconButton, Checkbox, Segmented, Slider, Switch, Textarea } from '@crackrammer/prism-design-react';
 import { useEffect, useRef, useState } from 'react';
 import { useI18n, type I18nKey } from '../../i18n/index.ts';
 import { isAndroidRuntime } from '../../providers/runtime.ts';
@@ -7,6 +7,7 @@ import {
     importCustomFontFile,
     readerStore,
     removeCustomFont,
+    resetReaderPreferencesToDefaults,
     setReaderSettingsTab,
     setTypographySheetOpen,
     updateReaderPreferences,
@@ -136,6 +137,24 @@ async function compressWallpaperFile(file: File): Promise<string> {
 }
 
 export function TypographySheet() {
+    const typographyOpen = useStore(readerStore, s => s.typographyOpen);
+    const [mounted, setMounted] = useState(typographyOpen);
+
+    if (typographyOpen && !mounted) {
+        setMounted(true);
+    }
+
+    useEffect(() => {
+        if (typographyOpen || !mounted) return;
+        const timer = window.setTimeout(() => setMounted(false), 260);
+        return () => window.clearTimeout(timer);
+    }, [typographyOpen, mounted]);
+
+    if (!mounted) return null;
+    return <TypographySheetContent />;
+}
+
+function TypographySheetContent() {
     const { t } = useI18n();
     const { typographyOpen, settingsTab, preferences, importedFonts, payload } =
         useStore(readerStore);
@@ -288,8 +307,7 @@ export function TypographySheet() {
                                             {t('typo.wideDoubleColHint')}
                                         </div>
                                     </div>
-                                    <Checkbox
-                                        nativeAppearance
+                                    <Switch
                                         wrapLabel={false}
                                         checked={preferences.paginationMode === 'paginated-double'}
                                         data-testid="toggle-wide-double-column"
@@ -300,7 +318,7 @@ export function TypographySheet() {
                                                     : 'paginated-single',
                                             })
                                         }
-                                        className="mt-0.5 accent-[var(--accent)] w-4 h-4 shrink-0 cursor-pointer"
+                                        className="mt-0.5 shrink-0"
                                     />
                                 </label>
                             ) : (
@@ -313,8 +331,7 @@ export function TypographySheet() {
                                             {t('reader.infiniteScrollHint')}
                                         </div>
                                     </div>
-                                    <Checkbox
-                                        nativeAppearance
+                                    <Switch
                                         wrapLabel={false}
                                         checked={preferences.infiniteScroll ?? true}
                                         data-testid="toggle-infinite-scroll"
@@ -323,7 +340,7 @@ export function TypographySheet() {
                                                 infiniteScroll: e.target.checked,
                                             })
                                         }
-                                        className="mt-0.5 accent-[var(--accent)] w-4 h-4 shrink-0 cursor-pointer"
+                                        className="mt-0.5 shrink-0"
                                     />
                                 </label>
                             )}
@@ -960,6 +977,21 @@ export function TypographySheet() {
                                 </div>
                             ) : null}
                         </section>
+
+                        <div className="flex justify-end">
+                            <Button
+                                size="sm"
+                                variant="ghost"
+                                data-testid="typo-reset-defaults-btn"
+                                onClick={() =>
+                                    void resetReaderPreferencesToDefaults().then(() =>
+                                        pushToast(t('typo.resetDefaultsDone'), 'info'),
+                                    )
+                                }
+                            >
+                                {t('typo.resetDefaults')}
+                            </Button>
+                        </div>
                     </div>
                 ) : null}
 
@@ -1103,6 +1135,23 @@ export function TypographySheet() {
                                                         )
                                                     }
                                                 />
+
+                                                <div className="flex justify-end">
+                                                    <Button
+                                                        size="sm"
+                                                        variant="ghost"
+                                                        data-testid="typo-reset-colors-btn"
+                                                        onClick={() =>
+                                                            void updateReaderPreferences({
+                                                                useCustomColors: false,
+                                                                customBgColor: activePreset.bg,
+                                                                customTextColor: activePreset.text,
+                                                            })
+                                                        }
+                                                    >
+                                                        {t('typo.resetColors')}
+                                                    </Button>
+                                                </div>
                                             </>
                                         );
                                     })()}
@@ -1116,8 +1165,7 @@ export function TypographySheet() {
                                 <span className="text-xs font-semibold text-[var(--text-primary)]">
                                     {t('typo.eyeCareTitle')}
                                 </span>
-                                <Checkbox
-                                    nativeAppearance
+                                <Switch
                                     wrapLabel={false}
                                     checked={preferences.eyeCareEnabled}
                                     data-testid="toggle-eye-care"
@@ -1126,7 +1174,7 @@ export function TypographySheet() {
                                             eyeCareEnabled: e.target.checked,
                                         })
                                     }
-                                    className="accent-[var(--accent)] w-4 h-4 cursor-pointer"
+                                    className="shrink-0"
                                 />
                             </label>
                             {preferences.eyeCareEnabled ? (
@@ -1192,6 +1240,7 @@ export function TypographySheet() {
                                                         ...preferences.backgroundImage,
                                                         enabled: false,
                                                         dataUrl: '',
+                                                        assetId: undefined,
                                                     },
                                                 })
                                             }
@@ -1275,6 +1324,21 @@ export function TypographySheet() {
                                 </div>
                             ) : null}
                         </section>
+
+                        <div className="flex justify-end">
+                            <Button
+                                size="sm"
+                                variant="ghost"
+                                data-testid="typo-reset-defaults-btn"
+                                onClick={() =>
+                                    void resetReaderPreferencesToDefaults().then(() =>
+                                        pushToast(t('typo.resetDefaultsDone'), 'info'),
+                                    )
+                                }
+                            >
+                                {t('typo.resetDefaults')}
+                            </Button>
+                        </div>
                     </div>
                 ) : null}
 
@@ -1286,8 +1350,7 @@ export function TypographySheet() {
                                 <span className="text-xs font-semibold text-[var(--text-primary)]">
                                     {t('reader.followSystemBrightness')}
                                 </span>
-                                <Checkbox
-                                    nativeAppearance
+                                <Switch
                                     wrapLabel={false}
                                     checked={preferences.followSystemBrightness}
                                     data-testid="toggle-follow-brightness"
@@ -1296,7 +1359,7 @@ export function TypographySheet() {
                                             followSystemBrightness: e.target.checked,
                                         })
                                     }
-                                    className="accent-[var(--accent)] w-4 h-4 cursor-pointer"
+                                    className="shrink-0"
                                 />
                             </label>
                             {!preferences.followSystemBrightness ? (
@@ -1334,8 +1397,7 @@ export function TypographySheet() {
                                         {t('reader.showSystemStatusBarHint')}
                                     </div>
                                 </div>
-                                <Checkbox
-                                    nativeAppearance
+                                <Switch
                                     wrapLabel={false}
                                     checked={preferences.showSystemStatusBar}
                                     data-testid="toggle-system-status-bar"
@@ -1344,7 +1406,7 @@ export function TypographySheet() {
                                             showSystemStatusBar: e.target.checked,
                                         })
                                     }
-                                    className="mt-0.5 accent-[var(--accent)] w-4 h-4 shrink-0 cursor-pointer"
+                                    className="mt-0.5 shrink-0"
                                 />
                             </label>
 
@@ -1357,8 +1419,7 @@ export function TypographySheet() {
                                         {t('reader.volumeKeyHint')}
                                     </div>
                                 </div>
-                                <Checkbox
-                                    nativeAppearance
+                                <Switch
                                     wrapLabel={false}
                                     checked={preferences.volumeKeyPaging}
                                     data-testid="toggle-volume-key-paging"
@@ -1367,7 +1428,7 @@ export function TypographySheet() {
                                             volumeKeyPaging: e.target.checked,
                                         })
                                     }
-                                    className="mt-0.5 accent-[var(--accent)] w-4 h-4 shrink-0 cursor-pointer"
+                                    className="mt-0.5 shrink-0"
                                 />
                             </label>
                         </section>

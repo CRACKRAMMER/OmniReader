@@ -1,5 +1,6 @@
 import type { BookSourceConfig, SourceCredentialEntry } from '../../types/index.ts';
-import { getKv, setKv } from '../../storage/repositories.ts';
+import { reqToPromise, runTx, STORES } from '../../storage/db.ts';
+import { assertSourceRevision, getKv, SOURCE_REVISION_KEY } from '../../storage/repositories.ts';
 import { isTauriRuntime } from '../runtime.ts';
 
 const SOURCES_KV_KEY = 'book_sources_v1';
@@ -49,8 +50,12 @@ export async function loadBookSources(): Promise<BookSourceConfig[]> {
     return Array.isArray(saved) ? saved : [];
 }
 
-export async function saveBookSources(sources: BookSourceConfig[]): Promise<void> {
-    await setKv(SOURCES_KV_KEY, sources);
+export async function saveBookSources(sources: BookSourceConfig[], expectedRevision: string | null): Promise<void> {
+    await runTx([STORES.KV_SETTINGS], 'readwrite', async stores => {
+        const store = stores[STORES.KV_SETTINGS];
+        await assertSourceRevision(expectedRevision, store);
+        await reqToPromise(store.put({ key: SOURCES_KV_KEY, value: sources }));
+    });
 }
 
 export async function loadActiveSyncSourceId(): Promise<string | null | undefined> {
@@ -60,12 +65,7 @@ export async function loadActiveSyncSourceId(): Promise<string | null | undefine
     return undefined;
 }
 
-export async function saveActiveSyncSourceId(sourceId: string | null): Promise<void> {
-    if (!sourceId) {
-        await setKv(ACTIVE_SYNC_KV_KEY, ACTIVE_SYNC_DISABLED_SENTINEL);
-    } else {
-        await setKv(ACTIVE_SYNC_KV_KEY, sourceId);
-    }
+async function setNativeActiveSource(sourceId: string | null): Promise<void> {
     if (isTauriRuntime()) {
         try {
             await tauriInvoke<TauriCredentialsSnapshot>('set_active_sync_source', {
@@ -92,8 +92,9 @@ export async function loadAllSourceCredentials(): Promise<{
                 }
             }
             tauriActiveSyncSourceId = snap?.active_sync_source_id ?? null;
-        } catch (err) {
-            console.warn('[OmniReader] Native credential store read failed, falling back to IDB:', err);
+        } catch {
+            // A read failure cannot establish whether a legacy web credential is still valid.
+            return { credentials: new Map(), tauriActiveSyncSourceId: null };
         }
         // Merge any IndexedDB fallback entries not present in native store
         const fallback = (await getKv<Record<string, SourceCredentialEntry>>(WEB_PERSISTED_CREDS_KV_KEY)) ?? {};
@@ -116,79 +117,148 @@ export async function loadAllSourceCredentials(): Promise<{
     }
     const ephemeral = readWebSessionMap();
     for (const [id, entry] of Object.entries(ephemeral)) {
-        if (entry?.access_token) {
+        // A session-only credential in this tab may predate a persistent login in another tab.
+        if (entry?.access_token && !map.has(id)) {
             map.set(id, entry);
         }
     }
     return { credentials: map, tauriActiveSyncSourceId: null };
 }
 
-export async function saveSourceCredential(
-    entry: SourceCredentialEntry,
-    options: { persistWebSession?: boolean; setActiveSync?: boolean } = {},
+/** Atomically update `WEB_PERSISTED_CREDS_KV_KEY` in a single IDB `readwrite` transaction. */
+async function mutatePersistedWebCreds(
+    mutator: (map: Record<string, SourceCredentialEntry>) => boolean,
+    expectedRevision?: string | null,
 ): Promise<void> {
-    if (isTauriRuntime()) {
-        try {
-            await tauriInvoke<TauriCredentialsSnapshot>('save_source_credential', {
-                entry,
-                setActiveSync: options.setActiveSync ?? null,
-            });
-            return;
-        } catch (err) {
-            console.warn('[OmniReader] Native credential store write failed, falling back to IDB:', err);
-            const persisted = {
-                ...((await getKv<Record<string, SourceCredentialEntry>>(WEB_PERSISTED_CREDS_KV_KEY)) ?? {}),
-            };
-            persisted[entry.source_id] = entry;
-            await setKv(WEB_PERSISTED_CREDS_KV_KEY, persisted);
-            return;
-        }
-    }
-
-    const persist = options.persistWebSession ?? true;
-    const persisted = {
-        ...((await getKv<Record<string, SourceCredentialEntry>>(WEB_PERSISTED_CREDS_KV_KEY)) ?? {}),
-    };
-    const ephemeral = readWebSessionMap();
-
-    if (persist) {
-        persisted[entry.source_id] = entry;
-        delete ephemeral[entry.source_id];
-    } else {
-        ephemeral[entry.source_id] = entry;
-        delete persisted[entry.source_id];
-    }
-
-    await setKv(WEB_PERSISTED_CREDS_KV_KEY, persisted);
-    writeWebSessionMap(ephemeral);
+    await runTx([STORES.KV_SETTINGS], 'readwrite', async stores => {
+        const store = stores[STORES.KV_SETTINGS];
+        if (expectedRevision !== undefined) await assertSourceRevision(expectedRevision, store);
+        await updateWebCredentials(store, mutator);
+    });
 }
 
-export async function deleteSourceCredential(sourceId: string): Promise<void> {
-    if (isTauriRuntime()) {
-        try {
-            await tauriInvoke<TauriCredentialsSnapshot>('remove_source_credential', {
-                sourceId,
+async function updateWebCredentials(
+    store: IDBObjectStore,
+    mutator: (map: Record<string, SourceCredentialEntry>) => boolean,
+): Promise<void> {
+    const row = await reqToPromise<{ value: Record<string, SourceCredentialEntry> } | undefined>(
+        store.get(WEB_PERSISTED_CREDS_KV_KEY),
+    );
+    const map = { ...(row?.value ?? {}) };
+    if (mutator(map)) {
+        await reqToPromise(store.put({ key: WEB_PERSISTED_CREDS_KV_KEY, value: map }));
+    }
+}
+
+interface SourceChange {
+    expectedRevision: string | null;
+    nextRevision: string;
+    sources: BookSourceConfig[];
+    active: string | null;
+    resetId?: string;
+    credential?: { sourceId: string; entry: SourceCredentialEntry | null; persist: boolean };
+}
+
+/** Publish configuration, active account, web credentials and cursor as one visible change. */
+export async function commitSourceChange(change: SourceChange): Promise<void> {
+    const { active, credential, sources, resetId, expectedRevision, nextRevision } = change;
+    const native = isTauriRuntime();
+    if (native && credential) {
+        await assertSourceRevision(expectedRevision);
+        if (credential.entry) {
+            await tauriInvoke('save_source_credential', { entry: credential.entry, setActiveSync: false });
+        } else {
+            await tauriInvoke('remove_source_credential', { sourceId: credential.sourceId });
+        }
+    }
+
+    await runTx([STORES.KV_SETTINGS], 'readwrite', async stores => {
+        const store = stores[STORES.KV_SETTINGS];
+        await assertSourceRevision(expectedRevision, store);
+        if (credential) {
+            await updateWebCredentials(store, map => {
+                if (!native && credential.persist && credential.entry) {
+                    map[credential.sourceId] = credential.entry;
+                } else {
+                    delete map[credential.sourceId];
+                }
+                return true;
             });
-        } catch (err) {
-            console.warn('[OmniReader] Native credential store delete failed:', err);
         }
-        const persisted = {
-            ...((await getKv<Record<string, SourceCredentialEntry>>(WEB_PERSISTED_CREDS_KV_KEY)) ?? {}),
-        };
-        if (sourceId in persisted) {
-            delete persisted[sourceId];
-            await setKv(WEB_PERSISTED_CREDS_KV_KEY, persisted);
+        if (resetId) {
+            await reqToPromise(store.delete('sync_cursor:' + resetId));
+            await reqToPromise(store.delete('catalog_version:' + resetId));
         }
+        await reqToPromise(store.put({ key: SOURCES_KV_KEY, value: sources }));
+        await reqToPromise(store.put({ key: ACTIVE_SYNC_KV_KEY, value: active ?? ACTIVE_SYNC_DISABLED_SENTINEL }));
+        await reqToPromise(store.put({ key: SOURCE_REVISION_KEY, value: nextRevision }));
+    });
+    if (!native && credential) {
+        mutateWebSessionCreds(map => {
+            if (!credential.persist && credential.entry) map[credential.sourceId] = credential.entry;
+            else delete map[credential.sourceId];
+        });
+    }
+    if (native) await setNativeActiveSource(active);
+}
+
+function mutateWebSessionCreds(
+    mutator: (map: Record<string, SourceCredentialEntry>) => void,
+): void {
+    const map = readWebSessionMap();
+    mutator(map);
+    writeWebSessionMap(map);
+}
+
+export async function saveSourceCredential(
+    entry: SourceCredentialEntry,
+    options: { persistWebSession?: boolean; setActiveSync?: boolean; expectedRevision?: string | null } = {},
+): Promise<void> {
+    if (isTauriRuntime()) {
+        await tauriInvoke<TauriCredentialsSnapshot>('save_source_credential', {
+            entry,
+            setActiveSync: options.setActiveSync ?? null,
+        });
+        await removeLegacyCredential(entry.source_id);
         return;
     }
 
-    const persisted = {
-        ...((await getKv<Record<string, SourceCredentialEntry>>(WEB_PERSISTED_CREDS_KV_KEY)) ?? {}),
-    };
-    delete persisted[sourceId];
-    await setKv(WEB_PERSISTED_CREDS_KV_KEY, persisted);
+    const persist = options.persistWebSession ?? true;
+    await mutatePersistedWebCreds(map => {
+        if (persist) {
+            map[entry.source_id] = entry;
+            return true;
+        }
+        if (entry.source_id in map) {
+            delete map[entry.source_id];
+            return true;
+        }
+        return false;
+    }, options.expectedRevision);
+    mutateWebSessionCreds(map => {
+        if (persist) {
+            delete map[entry.source_id];
+        } else {
+            map[entry.source_id] = entry;
+        }
+    });
+}
 
-    const ephemeral = readWebSessionMap();
-    delete ephemeral[sourceId];
-    writeWebSessionMap(ephemeral);
+async function removeLegacyCredential(sourceId: string): Promise<void> {
+    await mutatePersistedWebCreds(map => {
+        if (!Object.hasOwn(map, sourceId)) return false;
+        delete map[sourceId];
+        return true;
+    });
+}
+
+export async function deleteSourceCredential(sourceId: string): Promise<void> {
+    await removeLegacyCredential(sourceId);
+    if (isTauriRuntime()) {
+        await tauriInvoke<TauriCredentialsSnapshot>('remove_source_credential', { sourceId });
+        return;
+    }
+    mutateWebSessionCreds(map => {
+        delete map[sourceId];
+    });
 }

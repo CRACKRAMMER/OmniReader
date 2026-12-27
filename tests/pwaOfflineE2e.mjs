@@ -25,6 +25,14 @@ try {
     const id = name => page.getByTestId(name);
     const response = await page.goto(url);
     assert.ok(response.fromServiceWorker());
+    const cachedPaths = await page.evaluate(async () => {
+        const cache = await caches.open((await caches.keys()).find(name => name.startsWith('omnireader-shell-')));
+        return (await cache.keys()).map(request => new URL(request.url).pathname);
+    });
+    for (const file of ['jbig2_nowasm_fallback.js', 'openjpeg_nowasm_fallback.js', 'LICENSE_OPENJPEG', 'LICENSE_JBIG2']) {
+        assert.ok(cachedPaths.includes('/pdfjs/wasm/' + file), file);
+    }
+    assert.ok(!cachedPaths.some(path => path.includes('/quickjs-eval.')));
     await id('open-import-btn').click();
     const [chooser] = await Promise.all([
         page.waitForEvent('filechooser'),

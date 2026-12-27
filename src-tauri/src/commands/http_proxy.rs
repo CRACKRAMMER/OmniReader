@@ -118,10 +118,9 @@ pub struct NativeHttpRequest {
 }
 
 #[derive(Debug, Serialize)]
-pub struct NativeHttpResponse {
-    pub status: u16,
-    pub headers: HashMap<String, String>,
-    pub body_base64: String,
+struct NativeHttpResponseHeader {
+    status: u16,
+    headers: HashMap<String, String>,
 }
 
 fn is_blocked_ipv4(v4: Ipv4Addr) -> bool {
@@ -248,7 +247,7 @@ fn validate_request_target(raw_url: &str, raw_method: &str) -> Result<(Url, Meth
 }
 
 #[tauri::command]
-pub async fn native_http_request(req: NativeHttpRequest) -> Result<NativeHttpResponse, String> {
+pub async fn native_http_request(req: NativeHttpRequest) -> Result<tauri::ipc::Response, String> {
     let (url, method) = validate_request_target(&req.url, &req.method)?;
     let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(60_000).clamp(1_000, 180_000));
 
@@ -270,9 +269,19 @@ pub async fn native_http_request(req: NativeHttpRequest) -> Result<NativeHttpRes
         if encoded.len() > MAX_BODY_BASE64_BYTES {
             return Err("Request body exceeds 105 MiB limit".to_string());
         }
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(encoded.as_bytes())
-            .map_err(|_| "Invalid base64 request body".to_string())?;
+        let bytes = if encoded.len() > 1_048_576 {
+            tokio::task::spawn_blocking(move || {
+                base64::engine::general_purpose::STANDARD
+                    .decode(encoded.as_bytes())
+                    .map_err(|_| "Invalid base64 request body".to_string())
+            })
+            .await
+            .map_err(|e| format!("Failed to decode request body: {e}"))??
+        } else {
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded.as_bytes())
+                .map_err(|_| "Invalid base64 request body".to_string())?
+        };
         if bytes.len() > MAX_RESPONSE_BYTES {
             return Err("Request body exceeds 105 MiB limit".to_string());
         }
@@ -292,29 +301,43 @@ pub async fn native_http_request(req: NativeHttpRequest) -> Result<NativeHttpRes
         }
     }
 
-    if let Some(len) = response.content_length() {
-        if len as usize > MAX_RESPONSE_BYTES {
+    let initial_cap = if let Some(len) = response.content_length() {
+        let len = len as usize;
+        if len > MAX_RESPONSE_BYTES {
             return Err("Response exceeds 105 MiB limit".to_string());
         }
-    }
+        len.min(16 * 1024 * 1024)
+    } else {
+        0
+    };
 
-    let mut body = Vec::new();
+    let header_json = serde_json::to_vec(&NativeHttpResponseHeader {
+        status,
+        headers: out_headers,
+    })
+    .map_err(|e| format!("Failed to serialize HTTP response metadata: {e}"))?;
+    let header_len = u32::try_from(header_json.len())
+        .map_err(|_| "HTTP response metadata too large".to_string())?;
+
+    // Binary IPC frame: [4-byte big-endian header JSON length][UTF-8 header JSON][raw body bytes]
+    let mut frame = Vec::with_capacity(4 + header_json.len() + initial_cap);
+    frame.extend_from_slice(&header_len.to_be_bytes());
+    frame.extend_from_slice(&header_json);
+
+    let mut body_len: usize = 0;
     while let Some(chunk) = response
         .chunk()
         .await
         .map_err(|e| format!("Failed to read HTTP response body: {e}"))?
     {
-        if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+        body_len = body_len.saturating_add(chunk.len());
+        if body_len > MAX_RESPONSE_BYTES {
             return Err("Response exceeds 105 MiB limit".to_string());
         }
-        body.extend_from_slice(&chunk);
+        frame.extend_from_slice(&chunk);
     }
 
-    Ok(NativeHttpResponse {
-        status,
-        headers: out_headers,
-        body_base64: base64::engine::general_purpose::STANDARD.encode(&body),
-    })
+    Ok(tauri::ipc::Response::new(frame))
 }
 
 #[cfg(test)]

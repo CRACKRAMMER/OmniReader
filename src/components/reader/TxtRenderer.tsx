@@ -1,6 +1,7 @@
 import {
     forwardRef,
     Fragment,
+    memo,
     useCallback,
     useEffect,
     useImperativeHandle,
@@ -11,7 +12,7 @@ import {
     type ReactNode,
 } from 'react';
 import { useChineseScriptConverter } from '../../services/chineseScript.ts';
-import { isDuplicateChapterHeading } from '../../services/textReader.ts';
+import { isDuplicateChapterHeading } from '../../utils/chapterHeading.ts';
 import type {
     AnnotationRecord,
     ReaderPreferences,
@@ -37,6 +38,8 @@ import {
     captureScrollBlockAnchor,
     scrollElementToBlock,
     type ReadingAnchor,
+    locatorBlockIndex,
+    locatorBlockOffset,
 } from '../../utils/readingAnchor.ts';
 import {
     classNameForVerticalNumberKind,
@@ -81,12 +84,67 @@ function renderVerticalText(text: string): ReactNode {
     );
 }
 
+const TxtChapterBlock = memo(function TxtChapterBlock({
+    chapter,
+    convertScript,
+    isVerticalRtl,
+    paragraphSpacing,
+    textIndent,
+}: {
+    chapter: TxtChapter;
+    convertScript: (input: string) => string;
+    isVerticalRtl: boolean;
+    paragraphSpacing: number;
+    textIndent: number;
+}) {
+    const title = convertScript(chapter.title);
+    const dupFirst = isDuplicateChapterHeading(chapter.title, chapter.paragraphs[0]);
+    const bodyParagraphs = dupFirst ? chapter.paragraphs.slice(1) : chapter.paragraphs;
+    const startIdx = dupFirst ? 1 : 0;
+    const headingRaw = dupFirst ? convertScript(chapter.paragraphs[0].trim()) : title;
+
+    return (
+        <>
+            <h2
+                data-block-index={dupFirst ? 0 : undefined}
+                data-testid="txt-chapter-heading"
+                className="text-xl font-bold opacity-85"
+                style={{
+                    marginBlockStart: 0,
+                    marginBlockEnd: '1.5rem',
+                    textWrap: 'balance',
+                }}
+            >
+                {isVerticalRtl ? renderVerticalText(headingRaw) : headingRaw}
+            </h2>
+            {bodyParagraphs.map((paragraph, offset) => {
+                const idx = startIdx + offset;
+                const converted = convertScript(paragraph);
+                return (
+                    <p
+                        key={idx}
+                        data-block-index={idx}
+                        style={{
+                            marginBlockStart: 0,
+                            marginBlockEnd: `${paragraphSpacing}px`,
+                            textIndent: converted.trim() ? `${textIndent}em` : '0',
+                            minBlockSize: converted.trim() ? undefined : '0.75em',
+                        }}
+                    >
+                        {isVerticalRtl ? renderVerticalText(converted) : converted}
+                    </p>
+                );
+            })}
+        </>
+    );
+});
+
 export const TxtRenderer = forwardRef<
     RendererHandle,
     {
         chapters: TxtChapter[];
         currentLocator: ReadingLocator | null;
-        navigationCommand: { nonce: number; locator: ReadingLocator } | null;
+        navigationCommand: { nonce: number; locator: ReadingLocator; explicitBlock?: boolean } | null;
         annotations: AnnotationRecord[];
         preferences: ReaderPreferences;
         onProgressChange: (locator: ReadingLocator) => void;
@@ -124,11 +182,13 @@ export const TxtRenderer = forwardRef<
         fraction?: number;
         blockIndex?: number;
         blockOffsetRatio?: number;
+        explicitBlock?: boolean;
         targetChapter?: number;
     }>({
         nonce: navigationCommand?.nonce ?? 0,
-        blockIndex: currentLocator?.blockIndex,
-        blockOffsetRatio: 0,
+        blockIndex: locatorBlockIndex(currentLocator, navigationCommand?.explicitBlock),
+        blockOffsetRatio: locatorBlockOffset(currentLocator),
+        explicitBlock: navigationCommand?.explicitBlock,
         fraction: currentLocator?.blockProgress,
         targetChapter: initialIdx,
     });
@@ -149,7 +209,7 @@ export const TxtRenderer = forwardRef<
     const liveAnchorRef = useRef<ReadingAnchor>({
         chapterIndex: initialIdx,
         blockIndex: currentLocator?.blockIndex ?? 0,
-        blockOffsetRatio: 0,
+        blockOffsetRatio: locatorBlockOffset(currentLocator),
         chapterFraction: currentLocator?.blockProgress ?? 0,
     });
     const latestCallbacksRef = useRef({ onProgressChange, onPageMetricsChange });
@@ -273,13 +333,13 @@ export const TxtRenderer = forwardRef<
             Math.max(0, chapters.length - 1),
         );
         const nonce = navigationCommand.nonce;
-        const blockIdx = navigationCommand.locator.blockIndex;
+        const blockIdx = locatorBlockIndex(navigationCommand.locator, navigationCommand.explicitBlock);
         const blockProg = navigationCommand.locator.blockProgress;
         programmaticSeekUntilRef.current = Date.now() + 260;
         liveAnchorRef.current = {
             chapterIndex: targetCh,
             blockIndex: blockIdx ?? 0,
-            blockOffsetRatio: 0,
+            blockOffsetRatio: locatorBlockOffset(navigationCommand.locator),
             chapterFraction: blockProg ?? 0,
         };
 
@@ -294,7 +354,8 @@ export const TxtRenderer = forwardRef<
             setSeekState({
                 nonce,
                 blockIndex: blockIdx,
-                blockOffsetRatio: 0,
+                blockOffsetRatio: locatorBlockOffset(navigationCommand.locator),
+                explicitBlock: navigationCommand.explicitBlock,
                 fraction: blockProg,
                 targetChapter: targetCh,
             });
@@ -540,7 +601,9 @@ export const TxtRenderer = forwardRef<
 
             const hasBlockTarget =
                 seekState.blockIndex !== undefined &&
-                (seekState.blockIndex > 0 || (seekState.blockOffsetRatio ?? 0) > 0.01);
+                (seekState.blockIndex > 0 ||
+                    Boolean(seekState.explicitBlock) ||
+                    (seekState.blockOffsetRatio ?? 0) > 0);
 
             if (hasBlockTarget) {
                 const el = targetRoot.querySelector<HTMLElement>(
@@ -740,6 +803,7 @@ export const TxtRenderer = forwardRef<
                 onProgressChange({
                     chapterIndex: activeChIdx,
                     blockIndex: anchor.blockIndex,
+                    blockOffsetRatio: anchor.blockOffsetRatio,
                     charOffset: 0,
                     blockProgress: chapterFrac,
                     percentage: (activeChIdx + chapterFrac) / totalChapters,
@@ -797,6 +861,7 @@ export const TxtRenderer = forwardRef<
             onProgressChange({
                 chapterIndex: safeIndex,
                 blockIndex: anchor.blockIndex,
+                blockOffsetRatio: anchor.blockOffsetRatio,
                 charOffset: 0,
                 blockProgress: chapterFrac,
                 percentage: (safeIndex + chapterFrac) / totalChapters,
@@ -836,6 +901,7 @@ export const TxtRenderer = forwardRef<
             latestCallbacksRef.current.onProgressChange({
                 chapterIndex: safeIndex,
                 blockIndex: info.blockIndex,
+                blockOffsetRatio: info.blockOffsetRatio,
                 charOffset: 0,
                 blockProgress: info.fraction,
                 percentage: (safeIndex + info.fraction) / totalChapters,
@@ -1038,48 +1104,15 @@ export const TxtRenderer = forwardRef<
         transformOrigin: 'top center',
     };
 
-    const renderChapterBlocks = (ch: TxtChapter) => {
-        const title = convertScript(ch.title);
-        const dupFirst = isDuplicateChapterHeading(ch.title, ch.paragraphs[0]);
-        const bodyParagraphs = dupFirst ? ch.paragraphs.slice(1) : ch.paragraphs;
-        const startIdx = dupFirst ? 1 : 0;
-        const headingRaw = dupFirst ? convertScript(ch.paragraphs[0].trim()) : title;
-
-        return (
-            <>
-                <h2
-                    data-block-index={dupFirst ? 0 : undefined}
-                    data-testid="txt-chapter-heading"
-                    className="text-xl font-bold opacity-85"
-                    style={{
-                        marginBlockStart: 0,
-                        marginBlockEnd: '1.5rem',
-                        textWrap: 'balance',
-                    }}
-                >
-                    {isVerticalRtl ? renderVerticalText(headingRaw) : headingRaw}
-                </h2>
-                {bodyParagraphs.map((paragraph, offset) => {
-                    const idx = startIdx + offset;
-                    const converted = convertScript(paragraph);
-                    return (
-                        <p
-                            key={idx}
-                            data-block-index={idx}
-                            style={{
-                                marginBlockStart: 0,
-                                marginBlockEnd: `${preferences.paragraphSpacing}px`,
-                                textIndent: converted.trim() ? `${preferences.textIndent}em` : '0',
-                                minBlockSize: converted.trim() ? undefined : '0.75em',
-                            }}
-                        >
-                            {isVerticalRtl ? renderVerticalText(converted) : converted}
-                        </p>
-                    );
-                })}
-            </>
-        );
-    };
+    const renderChapterBlocks = (ch: TxtChapter) => (
+        <TxtChapterBlock
+            chapter={ch}
+            convertScript={convertScript}
+            isVerticalRtl={isVerticalRtl}
+            paragraphSpacing={preferences.paragraphSpacing}
+            textIndent={preferences.textIndent}
+        />
+    );
 
     const singleChapterProseNode = (
         <div
@@ -1182,6 +1215,7 @@ export const TxtRenderer = forwardRef<
                             seekFraction={seekState.fraction}
                             seekBlockIndex={seekState.blockIndex}
                             seekBlockOffsetRatio={seekState.blockOffsetRatio}
+                            seekExplicitBlock={seekState.explicitBlock}
                             seekNonce={seekState.nonce}
                             onPageInfoChange={handlePageInfoChange}
                             onBoundaryPrev={() => {

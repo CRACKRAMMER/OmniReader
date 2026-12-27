@@ -75,20 +75,46 @@ export async function cloudHttpRequest(
 
     if (!fetchImpl && isTauriRuntime()) {
         const { invoke } = await import('@tauri-apps/api/core');
-        const res = await invoke<NativeHttpResponseWire>('native_http_request', {
-            req: {
-                url: req.url,
-                method: req.method,
-                headers: req.headers ?? {},
-                body_base64: bodyBytes ? bytesToBase64(bodyBytes) : null,
-                timeout_ms: req.timeoutMs ?? 60_000,
+        const raw = await invoke<ArrayBuffer | Uint8Array | number[] | NativeHttpResponseWire>(
+            'native_http_request',
+            {
+                req: {
+                    url: req.url,
+                    method: req.method,
+                    headers: req.headers ?? {},
+                    body_base64: bodyBytes ? bytesToBase64(bodyBytes) : null,
+                    timeout_ms: req.timeoutMs ?? 60_000,
+                },
             },
-        });
-        const bytes = base64ToBytes(res.body_base64);
+        );
+        // Tauri's postMessage fallback can serialize the raw frame as a JSON byte array.
+        if (raw instanceof ArrayBuffer || raw instanceof Uint8Array || Array.isArray(raw)) {
+            const view = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+            if (view.byteLength < 4) {
+                throw new Error('Truncated native HTTP response frame');
+            }
+            const dv = new DataView(view.buffer, view.byteOffset, view.byteLength);
+            const headerLen = dv.getUint32(0, false);
+            if (4 + headerLen > view.byteLength) {
+                throw new Error('Malformed native HTTP response header frame');
+            }
+            const meta = JSON.parse(
+                bytesToUtf8(view.subarray(4, 4 + headerLen)),
+            ) as { status: number; headers?: Record<string, string> };
+            const bytes = view.subarray(4 + headerLen);
+            return {
+                status: meta.status,
+                ok: meta.status >= 200 && meta.status < 300,
+                headers: meta.headers ?? {},
+                bytes,
+                text: () => bytesToUtf8(bytes),
+            };
+        }
+        const bytes = base64ToBytes(raw.body_base64);
         return {
-            status: res.status,
-            ok: res.status >= 200 && res.status < 300,
-            headers: res.headers ?? {},
+            status: raw.status,
+            ok: raw.status >= 200 && raw.status < 300,
+            headers: raw.headers ?? {},
             bytes,
             text: () => bytesToUtf8(bytes),
         };

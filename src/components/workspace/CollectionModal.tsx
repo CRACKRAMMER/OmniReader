@@ -4,6 +4,7 @@ import { useI18n } from '../../i18n/index.ts';
 import { createLibraryCollection, updateLibraryCollection } from '../../stores/libraryStore.ts';
 import { pushToast } from '../../stores/toastStore.ts';
 import type { CollectionRecord } from '../../types/index.ts';
+import { collectionFitsSync } from '../../utils/syncBatches.ts';
 import { Button } from '../ui/Button.tsx';
 import { Modal } from '../ui/Modal.tsx';
 
@@ -96,6 +97,12 @@ function CollectionModalForm({
                     className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 text-sm text-[var(--text-primary)] outline-none focus:border-[var(--accent)] resize-none"
                 />
             </label>
+
+            {!collectionFitsSync(name.trim(), description.trim()) ? (
+                <p role="status" className="text-xs text-[var(--text-secondary)]">
+                    {t('sync.collectionLimit')}
+                </p>
+            ) : null}
 
             <div className="flex items-center justify-end gap-2.5 pt-1">
                 <Button variant="secondary" onClick={onClose} disabled={busy}>

@@ -20,14 +20,12 @@ on:
         type: string
   push:
     tags: ['v*']
-  release:
-    types: [published]
 
 permissions:
   contents: read
 
 concurrency:
-  group: arch-repo-${{ github.ref }}
+  group: arch-repo-${{ github.repository }}
   cancel-in-progress: false
 
 jobs:
@@ -42,6 +40,7 @@ jobs:
       repo_name: ${{ steps.target.outputs.repo_name }}
       pages_url: ${{ steps.target.outputs.pages_url }}
       use_external: ${{ steps.target.outputs.use_external }}
+      pkg_artifact_name: ${{ steps.artifact_names.outputs.pkg_artifact_name }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -88,6 +87,10 @@ jobs:
           cat arch-work/stage.json
           PKGVER="$(python3 -c 'import json; print(json.load(open("arch-work/stage.json"))["pkgver"])')"
           PKGREL_OUT="$(python3 -c 'import json; print(json.load(open("arch-work/stage.json"))["pkgrel"])')"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$PKGVER" ]; then
+            echo "::error::Tag and package versions do not match"
+            exit 1
+          fi
           echo "pkgver=$PKGVER" >> "$GITHUB_OUTPUT"
           echo "pkgrel=$PKGREL_OUT" >> "$GITHUB_OUTPUT"
 
@@ -114,10 +117,16 @@ jobs:
             archlinux:base-devel \
             bash /src/packaging/arch/docker_build_arch.sh
 
+      - name: Compute artifact names
+        id: artifact_names
+        run: |
+          echo "pkg_artifact_name=omnireader-arch-x86_64-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+          echo "site_artifact_name=omnireader-arch-site-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_OUTPUT"
+
       - name: Upload Arch package artifact
         uses: actions/upload-artifact@v4
         with:
-          name: omnireader-arch-x86_64-${{ github.sha }}-${{ github.run_attempt }}
+          name: ${{ steps.artifact_names.outputs.pkg_artifact_name }}
           path: arch-out/packages/*
           if-no-files-found: error
           retention-days: 14
@@ -125,7 +134,7 @@ jobs:
       - name: Upload static Pacman repository site artifact
         uses: actions/upload-artifact@v4
         with:
-          name: omnireader-arch-site-${{ github.sha }}-${{ github.run_attempt }}
+          name: ${{ steps.artifact_names.outputs.site_artifact_name }}
           path: arch-out/site
           include-hidden-files: true
           if-no-files-found: error
@@ -135,7 +144,7 @@ jobs:
     name: Publish gh-pages Pacman repo and attach Release assets
     needs: [build-arch]
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
@@ -145,13 +154,15 @@ jobs:
 
       - uses: actions/download-artifact@v4
         with:
-          name: omnireader-arch-x86_64-${{ github.sha }}-${{ github.run_attempt }}
+          name: ${{ needs.build-arch.outputs.pkg_artifact_name }}
           path: arch-packages
 
-      - name: Merge at publish time and CAS-push to CRACKRAMMER/arch-repo gh-pages
+      - name: Merge at publish time and fast-forward push to CRACKRAMMER/arch-repo gh-pages
         if: needs.build-arch.outputs.use_external == 'true' && (github.event_name != 'workflow_dispatch' || inputs.publish_pages != false)
         env:
           ARCH_REPO_TOKEN: ${{ secrets.ARCH_REPO_TOKEN }}
+          ARCH_GPG_PRIVATE_KEY: ${{ secrets.ARCH_GPG_PRIVATE_KEY }}
+          ARCH_GPG_PASSPHRASE: ${{ secrets.ARCH_GPG_PASSPHRASE }}
           TARGET_REPO: ${{ needs.build-arch.outputs.target_repo }}
           REPO_NAME: ${{ needs.build-arch.outputs.repo_name }}
           PAGES_URL: ${{ needs.build-arch.outputs.pages_url }}
@@ -159,15 +170,36 @@ jobs:
           PKGREL: ${{ needs.build-arch.outputs.pkgrel }}
           SOURCE_COMMIT: ${{ github.sha }}
         run: |
-          REMOTE_URL="https://x-access-token:${ARCH_REPO_TOKEN}@github.com/${TARGET_REPO}.git"
+          set -euo pipefail
+          REPO_URL="https://github.com/${TARGET_REPO}.git"
+          AUTH_HEADER="Authorization: basic $(printf 'x-access-token:%s' "$ARCH_REPO_TOKEN" | base64 -w0)"
+          HOST_UID="$(id -u)"
+          HOST_GID="$(id -g)"
+          export HOST_UID HOST_GID
+
+          git_auth() {
+            AUTH_HEADER="$AUTH_HEADER" git --config-env=http.https://github.com/.extraheader=AUTH_HEADER "$@"
+          }
+
           for attempt in 1 2 3 4; do
             echo "==> Publish-time merge attempt ${attempt}/4"
-            rm -rf merge-existing merge-site
-            mkdir -p merge-existing merge-site
-            BASE_SHA=""
-            if git clone --depth 1 --branch gh-pages "$REMOTE_URL" merge-existing 2>/dev/null; then
-              BASE_SHA="$(git -C merge-existing rev-parse HEAD)"
-              echo "==> Loaded latest gh-pages (${BASE_SHA::7}) for atomic merge"
+            WORK_ROOT="merge-attempt-${attempt}"
+            rm -rf "$WORK_ROOT"
+            mkdir -p "${WORK_ROOT}/existing" "${WORK_ROOT}/site"
+
+            LS_OUT="$(git_auth ls-remote --heads "$REPO_URL" gh-pages)"
+            HAS_EXISTING="false"
+            if [ -n "$LS_OUT" ]; then
+              HAS_EXISTING="true"
+              git_auth clone --depth 1 --branch gh-pages "$REPO_URL" "${WORK_ROOT}/repo"
+              if [ -n "$(find "${WORK_ROOT}/repo" -type l -print -quit)" ]; then
+                echo "::error::Unexpected symlink in the published repository"
+                exit 1
+              fi
+              cp -a "${WORK_ROOT}/repo/." "${WORK_ROOT}/existing/"
+              rm -rf "${WORK_ROOT}/existing/.git"
+              BASE_SHA="$(git -C "${WORK_ROOT}/repo" rev-parse HEAD)"
+              echo "==> Loaded latest gh-pages (${BASE_SHA::7}) for fast-forward merge"
             else
               echo "==> No existing gh-pages branch yet; initializing fresh Pacman repo"
             fi
@@ -175,15 +207,59 @@ jobs:
             docker run --rm \
               -v "$PWD:/src:ro" \
               -v "$PWD/arch-packages:/work/pkgs:ro" \
-              -v "$PWD/merge-existing:/work/existing:ro" \
-              -v "$PWD/merge-site:/work/site" \
+              -v "$PWD/${WORK_ROOT}/existing:/work/existing:ro" \
+              -v "$PWD/${WORK_ROOT}/site:/work/site" \
               -e REPO_NAME \
               -e PAGES_URL \
               -e PKGVER \
               -e SOURCE_COMMIT \
+              -e ARCH_GPG_PRIVATE_KEY \
+              -e ARCH_GPG_PASSPHRASE \
+              -e HOST_UID \
+              -e HOST_GID \
               archlinux:base-devel \
               bash -euo pipefail -c '
-                pacman -Sy --noconfirm --needed python >/dev/null
+                pacman -Sy --noconfirm archlinux-keyring >/dev/null
+                pacman -Syu --noconfirm --needed python gnupg >/dev/null
+                GPG_KEY_ID=""
+                GPG_FPR=""
+                GNUPG_TMP=""
+                cleanup() {
+                  if [ -n "$GNUPG_TMP" ] && [ -d "$GNUPG_TMP" ]; then
+                    gpgconf --kill gpg-agent >/dev/null 2>&1 || true
+                    rm -rf "$GNUPG_TMP"
+                  fi
+                  chown -R "${HOST_UID}:${HOST_GID}" /work/site || true
+                }
+                trap cleanup EXIT
+
+                if [ -n "${ARCH_GPG_PRIVATE_KEY:-}" ]; then
+                  echo "==> Importing GPG signing key for publish-time repo DB signing"
+                  GNUPG_TMP="$(mktemp -d)"
+                  chmod 700 "$GNUPG_TMP"
+                  export GNUPGHOME="$GNUPG_TMP"
+                  printf "batch\nyes\npinentry-mode loopback\n" > "$GNUPGHOME/gpg.conf"
+                  printf "allow-loopback-pinentry\nallow-preset-passphrase\ndefault-cache-ttl 3600\nmax-cache-ttl 7200\n" > "$GNUPGHOME/gpg-agent.conf"
+                  gpgconf --launch gpg-agent
+                  if [ -n "${ARCH_GPG_PASSPHRASE:-}" ]; then
+                    printf "%s\n" "$ARCH_GPG_PRIVATE_KEY" | gpg --batch --yes --passphrase-fd 3 --import 3<<<"$ARCH_GPG_PASSPHRASE"
+                  else
+                    printf "%s\n" "$ARCH_GPG_PRIVATE_KEY" | gpg --batch --yes --import
+                  fi
+                  GPG_FPR="$(gpg --list-secret-keys --with-colons | awk -F: '\''$1 == "fpr" {print $10; exit}'\'')"
+                  if [ -z "$GPG_FPR" ]; then
+                    echo "Error: Failed to extract secret key fingerprint" >&2
+                    exit 1
+                  fi
+                  GPG_KEY_ID="$GPG_FPR"
+                  if [ -n "${ARCH_GPG_PASSPHRASE:-}" ] && [ -x /usr/lib/gnupg/gpg-preset-passphrase ]; then
+                    while IFS= read -r keygrip; do
+                      [ -n "$keygrip" ] || continue
+                      printf "%s\n" "$ARCH_GPG_PASSPHRASE" | /usr/lib/gnupg/gpg-preset-passphrase --preset "$keygrip"
+                    done < <(gpg --list-secret-keys --with-keygrip --with-colons | awk -F: '\''$1 == "grp" {print $10}'\'')
+                  fi
+                fi
+
                 python /src/packaging/arch/build_repo.py build-site \
                   --pkg-dir /work/pkgs \
                   --site-dir /work/site \
@@ -192,36 +268,57 @@ jobs:
                   --pages-url "$PAGES_URL" \
                   --version "$PKGVER" \
                   --commit "$SOURCE_COMMIT" \
+                  --gpg-key-id "$GPG_KEY_ID" \
+                  --gpg-fingerprint "$GPG_FPR" \
                   --existing-site-dir /work/existing
-                chmod -R a+rX /work/site
+                chmod -R u+rwX,go+rX /work/site
               '
 
-            test -f merge-site/.nojekyll
-            test -f merge-site/index.html
-            test -f "merge-site/arch/x86_64/${REPO_NAME}.db"
-            test ! -L "merge-site/arch/x86_64/${REPO_NAME}.db"
-            test -f "merge-site/arch/x86_64/${REPO_NAME}.files"
-            test ! -L "merge-site/arch/x86_64/${REPO_NAME}.files"
+            test -f "${WORK_ROOT}/site/arch/x86_64/omnireader-${PKGVER}-${PKGREL}-x86_64.pkg.tar.zst"
+            test -f "${WORK_ROOT}/site/.nojekyll"
+            test -f "${WORK_ROOT}/site/index.html"
+            test -f "${WORK_ROOT}/site/arch/x86_64/${REPO_NAME}.db"
+            test ! -L "${WORK_ROOT}/site/arch/x86_64/${REPO_NAME}.db"
+            test -f "${WORK_ROOT}/site/arch/x86_64/${REPO_NAME}.files"
+            test ! -L "${WORK_ROOT}/site/arch/x86_64/${REPO_NAME}.files"
+            if [ -n "${ARCH_GPG_PRIVATE_KEY:-}" ]; then
+              test -f "${WORK_ROOT}/site/${REPO_NAME}.gpg"
+              test -f "${WORK_ROOT}/site/arch/x86_64/${REPO_NAME}.db.sig"
+              test -f "${WORK_ROOT}/site/arch/x86_64/${REPO_NAME}.files.sig"
+            fi
 
-            (
-              cd merge-site
-              git init -b gh-pages
-              git config user.name "github-actions[bot]"
-              git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-              git add -A
-              git commit -m "chore(arch): publish omnireader ${PKGVER}-${PKGREL} (${SOURCE_COMMIT::7})"
-              git remote add origin "$REMOTE_URL"
-              if [ -n "$BASE_SHA" ]; then
-                git push --force-with-lease="refs/heads/gh-pages:${BASE_SHA}" origin gh-pages:gh-pages
-              else
-                git push origin gh-pages:gh-pages
+            if [ "$HAS_EXISTING" = "true" ]; then
+              PUSH_DIR="${WORK_ROOT}/repo"
+              # Retire only older OmniReader packages. Keep all unrelated site files.
+              if [ -d "$PUSH_DIR/arch/x86_64" ]; then
+                find "$PUSH_DIR/arch/x86_64" -maxdepth 1 -type f -regextype posix-extended \
+                  -regex '.*/omnireader-[^-]+-[^-]+-x86_64\.pkg\.tar\.zst(\.sig)?' -delete
               fi
-            ) && exit 0
+              cp -a "${WORK_ROOT}/site/." "$PUSH_DIR/"
+            else
+              PUSH_DIR="${WORK_ROOT}/site"
+              git -C "$PUSH_DIR" init -b gh-pages
+              git -C "$PUSH_DIR" remote add origin "$REPO_URL"
+            fi
 
-            echo "::warning::Concurrent gh-pages update detected (expected ${BASE_SHA:-<empty>}); retrying..."
+            git -C "$PUSH_DIR" config user.name "CRACKRAMMER"
+            git -C "$PUSH_DIR" config user.email "30409508+CRACKRAMMER@users.noreply.github.com"
+            git -C "$PUSH_DIR" add -A
+            if git -C "$PUSH_DIR" diff --cached --quiet; then
+              echo "==> No changes to publish to gh-pages"
+              exit 0
+            fi
+            git -C "$PUSH_DIR" commit -m "chore(arch): publish omnireader ${PKGVER}-${PKGREL} (${SOURCE_COMMIT::7})"
+            if git_auth -C "$PUSH_DIR" push origin gh-pages:gh-pages; then
+              rm -rf "$WORK_ROOT"
+              exit 0
+            fi
+
+            echo "::warning::Concurrent gh-pages update detected; retrying fast-forward merge..."
+            rm -rf "$WORK_ROOT"
             sleep 4
           done
-          echo "::error::Failed to CAS-push merged gh-pages after 4 attempts"
+          echo "::error::Failed to fast-forward push merged gh-pages after 4 attempts"
           exit 1
 
       - name: Attach .pkg.tar.zst package to matching GitHub Release if present

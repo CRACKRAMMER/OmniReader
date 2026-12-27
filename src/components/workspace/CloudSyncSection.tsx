@@ -1,4 +1,4 @@
-import { Checkbox, Form, Input, Segmented } from '@crackrammer/prism-design-react';
+import { Form, Input, Segmented, Switch } from '@crackrammer/prism-design-react';
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { useI18n } from '../../i18n/index.ts';
 import {
@@ -17,6 +17,7 @@ import { isTauriRuntime } from '../../providers/runtime.ts';
 import { pushToast } from '../../stores/toastStore.ts';
 import { Badge } from '../ui/Badge.tsx';
 import { Button } from '../ui/Button.tsx';
+import { ConfirmDialog } from '../ui/ConfirmDialog.tsx';
 import { IconCloud, IconSync, IconTrash } from '../ui/Icons.tsx';
 
 export function CloudSyncSection() {
@@ -24,6 +25,7 @@ export function CloudSyncSection() {
     const [activeKind, setActiveKind] = useState<CloudSyncProviderKind>('webdav');
     const [overview, setOverview] = useState<CloudSyncOverview | null>(null);
     const [busy, setBusy] = useState(false);
+    const [confirmDisconnect, setConfirmDisconnect] = useState<'webdav' | 'gdrive' | null>(null);
 
     // WebDAV form
     const [davUrl, setDavUrl] = useState('');
@@ -115,6 +117,8 @@ export function CloudSyncSection() {
             setDavSyncBooks(false);
             await refresh();
             pushToast(t('settings.cloudDisconnected'), 'info');
+        } catch (err) {
+            pushToast(err instanceof Error ? err.message : 'Disconnect failed', 'error');
         } finally {
             setBusy(false);
         }
@@ -182,6 +186,8 @@ export function CloudSyncSection() {
             await disconnectGoogleDriveAccount();
             await refresh();
             pushToast(t('settings.cloudDisconnected'), 'info');
+        } catch (err) {
+            pushToast(err instanceof Error ? err.message : 'Disconnect failed', 'error');
         } finally {
             setBusy(false);
         }
@@ -285,15 +291,14 @@ export function CloudSyncSection() {
                             </label>
                         </div>
 
-                        <label className="flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer">
-                            <Checkbox
-                                nativeAppearance
+                        <label className="flex items-center justify-between gap-2 text-xs text-[var(--text-secondary)] cursor-pointer">
+                            <span>{t('settings.cloudSyncBooks')}</span>
+                            <Switch
                                 wrapLabel={false}
                                 checked={davSyncBooks}
                                 onChange={e => setDavSyncBooks(e.target.checked)}
                                 data-testid="webdav-sync-books-checkbox"
                             />
-                            {t('settings.cloudSyncBooks')}
                         </label>
 
                         {!isTauriRuntime() ? (
@@ -336,7 +341,7 @@ export function CloudSyncSection() {
                                         size="sm"
                                         variant="ghost"
                                         disabled={busy}
-                                        onClick={() => void handleClearWebDav()}
+                                        onClick={() => setConfirmDisconnect('webdav')}
                                         data-testid="webdav-clear-btn"
                                     >
                                         <IconTrash size={13} />
@@ -373,9 +378,9 @@ export function CloudSyncSection() {
                             />
                         </label>
 
-                        <label className="flex items-center gap-2 text-xs text-[var(--text-secondary)] cursor-pointer">
-                            <Checkbox
-                                nativeAppearance
+                        <label className="flex items-center justify-between gap-2 text-xs text-[var(--text-secondary)] cursor-pointer">
+                            <span>{t('settings.cloudSyncBooks')}</span>
+                            <Switch
                                 wrapLabel={false}
                                 checked={gdriveSyncBooks}
                                 onChange={e => {
@@ -385,7 +390,6 @@ export function CloudSyncSection() {
                                 }}
                                 data-testid="gdrive-sync-books-checkbox"
                             />
-                            {t('settings.cloudSyncBooks')}
                         </label>
 
                         {overview?.gdrive?.lastSyncAt ? (
@@ -425,7 +429,7 @@ export function CloudSyncSection() {
                                         size="sm"
                                         variant="secondary"
                                         disabled={busy}
-                                        onClick={() => void handleDisconnectGDrive()}
+                                        onClick={() => setConfirmDisconnect('gdrive')}
                                         data-testid="gdrive-disconnect-btn"
                                     >
                                         {t('settings.gdriveDisconnect')}
@@ -436,6 +440,29 @@ export function CloudSyncSection() {
                     </div>
                 )}
             </div>
+
+            <ConfirmDialog
+                open={confirmDisconnect !== null}
+                title={
+                    confirmDisconnect === 'webdav'
+                        ? t('settings.webdavClear')
+                        : t('settings.gdriveDisconnect')
+                }
+                message={t('settings.cloudDisconnectConfirm', {
+                    provider: confirmDisconnect === 'webdav' ? 'WebDAV' : 'Google Drive',
+                })}
+                busy={busy}
+                onCancel={() => setConfirmDisconnect(null)}
+                onConfirm={async () => {
+                    const target = confirmDisconnect;
+                    setConfirmDisconnect(null);
+                    if (target === 'webdav') {
+                        await handleClearWebDav();
+                    } else if (target === 'gdrive') {
+                        await handleDisconnectGDrive();
+                    }
+                }}
+            />
         </section>
     );
 }

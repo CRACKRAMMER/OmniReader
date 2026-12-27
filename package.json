@@ -1,7 +1,7 @@
 {
   "name": "omnireader",
   "private": true,
-  "version": "2.1.4",
+  "version": "2.2.0",
   "license": "MIT",
   "type": "module",
   "scripts": {
@@ -15,7 +15,7 @@
     "android:dev": "tauri android dev",
     "android:build": "tauri android build --apk",
     "package:local": "bash scripts/package-local.sh",
-    "test": "node --experimental-strip-types --test tests/*.test.mjs",
+    "test": "node --experimental-strip-types --test --test-concurrency=4 tests/*.test.mjs",
     "test:android": "node tests/androidEmulator.mjs",
     "test:e2e": "npm run build && node tests/mockOblpAcceptance.mjs && node tests/readerFixesE2e.mjs && node tests/pwaOfflineE2e.mjs"
   },
@@ -29,6 +29,7 @@
     "dompurify": "^3.4.14",
     "jschardet": "^3.1.4",
     "jszip": "^3.10.1",
+    "mdast-util-from-markdown": "^2.0.3",
     "opencc-js": "^1.4.2",
     "pdfjs-dist": "^6.3.289",
     "react": "^19.2.0",

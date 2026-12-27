@@ -1,13 +1,13 @@
 import { Button as IconButton, Card, Input } from '@crackrammer/prism-design-react';
-import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useI18n } from '../../i18n/index.ts';
 import { useStore } from '../../stores/createStore.ts';
 import {
+    batchDeleteLocalBooks,
     batchUpdateLibraryBooks,
     computeShelfBooks,
     deleteLibraryCollection,
     evictLocalCacheForBook,
-    importWebFiles,
     libraryStore,
     selectFilteredBooks,
     setActiveWorkspaceTab,
@@ -62,12 +62,11 @@ export function ShelfView({
     const { filters, collections, downloadingIds } = lib;
     const shelfColumns: ShelfColumns = preferences.shelfColumns ?? 3;
 
-    const [dragging, setDragging] = useState(false);
     const [selectMode, setSelectMode] = useState(false);
-    const [selectedIds, setSelectedIds] = useState<string[]>([]);
     const [deleteCollectionTarget, setDeleteCollectionTarget] =
         useState<CollectionRecord | null>(null);
     const [confirmEvictOpen, setConfirmEvictOpen] = useState(false);
+    const [confirmDeleteLocalOpen, setConfirmDeleteLocalOpen] = useState(false);
     const [contextTarget, setContextTarget] = useState<BookContextTarget | null>(null);
     const { getTriggerProps } = useBookContextTrigger(setContextTarget);
 
@@ -75,7 +74,17 @@ export function ShelfView({
     const filtered = useMemo(() => selectFilteredBooks(unified, filters), [unified, filters]);
     const hasBackendSources = sources.some(s => s.enabled);
 
-    const filterKey = `${filters.query}|${filters.format}|${filters.status}|${filters.collectionId}|${filters.sourceId}|${filters.sort}|${filters.viewMode}`;
+    const filterKey = `${JSON.stringify(filters)}`;
+    const [selection, setSelection] = useState<{ key: string; ids: string[] }>({ key: filterKey, ids: [] });
+    if (selection.key !== filterKey) setSelection({ key: filterKey, ids: [] });
+    const setSelectedIds = (ids: string[]) => setSelection({ key: filterKey, ids });
+    const selectedBooks = useMemo(() => {
+        if (selection.key !== filterKey || !selection.ids.length) return [];
+        const ids = new Set(selection.ids);
+        return filtered.filter(book => ids.has(book.id));
+    }, [filtered, filterKey, selection]);
+    const selectedIds = selectedBooks.map(book => book.id);
+    const selectedSet = new Set(selectedIds);
     const [windowState, setWindowState] = useState({ key: filterKey, count: SHELF_PAGE_SIZE });
     const visibleCount = windowState.key === filterKey ? windowState.count : SHELF_PAGE_SIZE;
     const visibleBooks = useMemo(
@@ -112,9 +121,7 @@ export function ShelfView({
     );
 
     const toggleSelect = (id: string) => {
-        setSelectedIds(prev =>
-            prev.includes(id) ? prev.filter(item => item !== id) : [...prev, id],
-        );
+        setSelectedIds(selectedSet.has(id) ? selectedIds.filter(item => item !== id) : [...selectedIds, id]);
     };
 
     const handleBatchStatus = async (readingStatus: ReadingStatus) => {
@@ -125,6 +132,16 @@ export function ShelfView({
         setSelectMode(false);
     };
 
+    const evictableSelectedIds = useMemo(
+        () => selectedBooks.filter(b => b.hasRemoteCopy && b.hasLocalPayload).map(b => b.id),
+        [selectedBooks],
+    );
+
+    const deletableLocalSelectedIds = useMemo(
+        () => selectedBooks.filter(b => !b.hasRemoteCopy).map(b => b.id),
+        [selectedBooks],
+    );
+
     const handleBatchAddCollection = async (collectionId: string) => {
         if (!collectionId || !selectedIds.length) return;
         await batchUpdateLibraryBooks(selectedIds, { addCollectionIds: [collectionId] });
@@ -133,55 +150,36 @@ export function ShelfView({
         setSelectMode(false);
     };
 
+    const handleBatchRemoveFromActiveCollection = async () => {
+        if (!activeCollection || !selectedIds.length) return;
+        await batchUpdateLibraryBooks(selectedIds, {
+            removeCollectionIds: [activeCollection.id],
+        });
+        pushToast(t('common.save'), 'success');
+        setSelectedIds([]);
+        setSelectMode(false);
+    };
+
     const handleBatchEvict = async () => {
-        for (const id of selectedIds) {
-            const book = unified.find(b => b.id === id);
-            if (book?.hasRemoteCopy && book.hasLocalPayload) {
-                await evictLocalCacheForBook(id);
-            }
+        for (const id of evictableSelectedIds) {
+            await evictLocalCacheForBook(id);
         }
         setConfirmEvictOpen(false);
         setSelectedIds([]);
         setSelectMode(false);
     };
 
-    const handleDrop = async (e: DragEvent<HTMLDivElement>) => {
-        e.preventDefault();
-        setDragging(false);
-        const files = Array.from(e.dataTransfer.files).filter(f =>
-            /\.(txt|md|markdown|epub|pdf)$/i.test(f.name),
-        );
-        if (!files.length) return;
-        try {
-            const imported = await importWebFiles(files);
-            pushToast(t('import.done', { count: imported.length }), 'success');
-        } catch (err) {
-            pushToast(err instanceof Error ? err.message : 'Import failed', 'error');
-        }
+    const handleBatchDeleteLocal = async () => {
+        if (!deletableLocalSelectedIds.length) return;
+        await batchDeleteLocalBooks(deletableLocalSelectedIds);
+        pushToast(t('common.delete'), 'info');
+        setConfirmDeleteLocalOpen(false);
+        setSelectedIds([]);
+        setSelectMode(false);
     };
 
     return (
-        <div
-            className="flex flex-col gap-5 relative"
-            data-testid="shelf-view"
-            onDragOver={e => {
-                e.preventDefault();
-                setDragging(true);
-            }}
-            onDragLeave={e => {
-                if (!e.currentTarget.contains(e.relatedTarget as Node)) {
-                    setDragging(false);
-                }
-            }}
-            onDrop={e => void handleDrop(e)}
-        >
-            {dragging ? (
-                <div className="fixed inset-0 z-40 flex items-center justify-center bg-[var(--bg-overlay)] backdrop-blur-xs pointer-events-none">
-                    <div className="rounded-2xl bg-[var(--bg-surface)] border-2 border-dashed border-[var(--accent)] px-8 py-6 text-base font-medium text-[var(--text-primary)] shadow-[var(--shadow-float)]">
-                        {t('desk.dropHint')}
-                    </div>
-                </div>
-            ) : null}
+        <div className="flex flex-col gap-5 relative" data-testid="shelf-view">
             <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5">
                     <h1
@@ -233,7 +231,7 @@ export function ShelfView({
                             onChange={e => setLibraryFilters({ query: e.target.value })}
                             placeholder={t('shelf.searchPlaceholder')}
                             data-testid="shelf-search-input"
-                            className="w-full h-9 pl-9 pr-3 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-sm text-[var(--text-primary)] outline-none focus:border-[var(--accent)]"
+                            className="w-full h-9 pl-9 pr-3 rounded-lg bg-[var(--bg-canvas)] border border-[var(--border-subtle)] text-sm text-[var(--text-primary)] focus:border-[var(--accent)]"
                         />
                     </div>
 
@@ -424,51 +422,105 @@ export function ShelfView({
             </Card>
 
             {/* Batch Action Bar */}
-            {selectMode && selectedIds.length > 0 ? (
+            {selectMode ? (
                 <Card
                     data-testid="shelf-batch-bar"
                     className="rounded-xl bg-[var(--bg-surface)] border border-[var(--accent)] px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 shadow-[var(--shadow-card)]"
                 >
-                    <span className="text-xs font-semibold text-[var(--text-primary)]">
-                        {t('shelf.selectedCount', { count: selectedIds.length })}
-                    </span>
                     <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-xs font-semibold text-[var(--text-primary)]">
+                            {t('shelf.selectedCount', { count: selectedIds.length })}
+                        </span>
                         <Button
                             size="sm"
-                            variant="secondary"
-                            onClick={() => void handleBatchStatus('reading')}
+                            variant="ghost"
+                            disabled={filtered.every(book => selectedSet.has(book.id))}
+                            onClick={() => setSelectedIds(filtered.map(b => b.id))}
+                            data-testid="shelf-select-all-btn"
                         >
-                            {t('status.reading')}
+                            {t('shelf.selectAll')}
                         </Button>
-                        <Button
-                            size="sm"
-                            variant="secondary"
-                            onClick={() => void handleBatchStatus('finished')}
-                            data-testid="batch-mark-finished"
-                        >
-                            {t('status.finished')}
-                        </Button>
-                        {collections.length > 0 ? (
-                            <Select
-                                value=""
-                                placeholder={t('shelf.batchAddCol')}
-                                ariaLabel={t('shelf.batchAddCol')}
-                                testId="shelf-batch-col-select"
+                        {selectedIds.length > 0 ? (
+                            <Button
                                 size="sm"
-                                onChange={val => {
-                                    if (val) void handleBatchAddCollection(val);
-                                }}
-                                options={collections.map(c => ({ value: c.id, label: c.name }))}
-                            />
+                                variant="ghost"
+                                onClick={() => setSelectedIds([])}
+                                data-testid="shelf-clear-selection-btn"
+                            >
+                                {t('shelf.clearSelection')}
+                            </Button>
                         ) : null}
-                        <Button
-                            size="sm"
-                            variant="danger"
-                            onClick={() => setConfirmEvictOpen(true)}
-                        >
-                            {t('shelf.batchEvict')}
-                        </Button>
                     </div>
+                    {selectedIds.length > 0 ? (
+                        <div className="flex flex-wrap items-center gap-2">
+                            <Button
+                                size="sm"
+                                variant="secondary"
+                                onClick={() => void handleBatchStatus('unread')}
+                                data-testid="batch-mark-unread"
+                            >
+                                {t('shelf.markUnread')}
+                            </Button>
+                            <Button
+                                size="sm"
+                                variant="secondary"
+                                onClick={() => void handleBatchStatus('reading')}
+                            >
+                                {t('status.reading')}
+                            </Button>
+                            <Button
+                                size="sm"
+                                variant="secondary"
+                                onClick={() => void handleBatchStatus('finished')}
+                                data-testid="batch-mark-finished"
+                            >
+                                {t('status.finished')}
+                            </Button>
+                            {activeCollection ? (
+                                <Button
+                                    size="sm"
+                                    variant="secondary"
+                                    onClick={() => void handleBatchRemoveFromActiveCollection()}
+                                    data-testid="batch-remove-from-collection"
+                                >
+                                    {t('shelf.removeFromCollection')}
+                                </Button>
+                            ) : null}
+                            {collections.length > 0 ? (
+                                <Select
+                                    value=""
+                                    placeholder={t('shelf.batchAddCol')}
+                                    ariaLabel={t('shelf.batchAddCol')}
+                                    testId="shelf-batch-col-select"
+                                    size="sm"
+                                    onChange={val => {
+                                        if (val) void handleBatchAddCollection(val);
+                                    }}
+                                    options={collections.map(c => ({ value: c.id, label: c.name }))}
+                                />
+                            ) : null}
+                            {evictableSelectedIds.length > 0 ? (
+                                <Button
+                                    size="sm"
+                                    variant="secondary"
+                                    onClick={() => setConfirmEvictOpen(true)}
+                                    data-testid="batch-evict-btn"
+                                >
+                                    {t('shelf.batchEvict')}
+                                </Button>
+                            ) : null}
+                            {deletableLocalSelectedIds.length > 0 ? (
+                                <Button
+                                    size="sm"
+                                    variant="danger"
+                                    onClick={() => setConfirmDeleteLocalOpen(true)}
+                                    data-testid="batch-delete-local-btn"
+                                >
+                                    {t('shelf.batchDeleteLocal')}
+                                </Button>
+                            ) : null}
+                        </div>
+                    ) : null}
                 </Card>
             ) : null}
 
@@ -494,7 +546,7 @@ export function ShelfView({
                     className={getShelfGridClass(shelfColumns)}
                 >
                     {visibleBooks.map(book => {
-                        const selected = selectedIds.includes(book.id);
+                        const selected = selectedSet.has(book.id);
                         const dlPct = downloadingIds[book.id];
                         const compact = shelfColumns >= 3;
                         return (
@@ -502,6 +554,10 @@ export function ShelfView({
                                 key={book.id}
                                 data-testid={`shelf-book-${book.id}`}
                                 {...getTriggerProps(book, { disabled: selectMode })}
+                                style={{
+                                    contentVisibility: 'auto',
+                                    containIntrinsicSize: 'auto 260px',
+                                }}
                                 className={`group flex flex-col ${compact ? 'gap-1.5 p-0.5' : 'gap-2 p-1.5'} rounded-xl transition-colors ${
                                     selected ? 'ring-2 ring-[var(--accent)] bg-[var(--accent-soft)]' : ''
                                 }`}
@@ -521,6 +577,7 @@ export function ShelfView({
                                             author={book.author}
                                             format={book.format}
                                             localCoverBlob={book.localCoverBlob}
+                                            hasLocalCover={book.hasLocalCover}
                                             hasRemoteCover={book.hasRemoteCover}
                                             updatedAt={book.updatedAt}
                                             compact={compact}
@@ -546,13 +603,17 @@ export function ShelfView({
 
                                 <div className="px-0.5 flex items-start justify-between gap-0.5">
                                     <div className="min-w-0 flex-1">
-                                        <div
-                                            className={`${
+                                        <button
+                                            type="button"
+                                            onClick={() =>
+                                                selectMode ? toggleSelect(book.id) : onOpenBook(book.id)
+                                            }
+                                            className={`block w-full min-w-0 text-left cursor-pointer hover:text-[var(--accent)] transition-colors ${
                                                 shelfColumns === 4 ? 'text-[11px]' : 'text-xs'
-                                            } font-semibold text-[var(--text-primary)] truncate`}
+                                            } font-semibold text-[var(--text-primary)]`}
                                         >
-                                            {book.title}
-                                        </div>
+                                            <span className="block truncate">{book.title}</span>
+                                        </button>
                                         {shelfColumns < 4 ? (
                                             <div className="text-[10px] text-[var(--text-muted)] truncate">
                                                 {book.author || book.format.toUpperCase()}
@@ -592,7 +653,7 @@ export function ShelfView({
             ) : (
                 <Card className="rounded-2xl bg-[var(--bg-surface)] border border-[var(--border-subtle)] divide-y divide-[var(--border-subtle)] overflow-hidden shadow-[var(--shadow-card)]">
                     {visibleBooks.map(book => {
-                        const selected = selectedIds.includes(book.id);
+                        const selected = selectedSet.has(book.id);
                         return (
                             <div
                                 key={book.id}
@@ -694,6 +755,16 @@ export function ShelfView({
                 danger={false}
                 onCancel={() => setConfirmEvictOpen(false)}
                 onConfirm={handleBatchEvict}
+            />
+
+            <ConfirmDialog
+                open={confirmDeleteLocalOpen}
+                title={t('shelf.batchDeleteLocal')}
+                message={t('shelf.batchDeleteConfirm', {
+                    count: deletableLocalSelectedIds.length,
+                })}
+                onCancel={() => setConfirmDeleteLocalOpen(false)}
+                onConfirm={handleBatchDeleteLocal}
             />
 
             <BookContextMenu

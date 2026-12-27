@@ -8,21 +8,46 @@ import tailwindcss from '@tailwindcss/vite'
 
 // Bundle the PDF decoder's character maps, fallback fonts and image codecs for offline use.
 function pdfAssets(): Plugin {
-  const assets = ['cmaps', 'standard_fonts', 'wasm'].flatMap(directory => {
-    const root = fileURLToPath(new URL(`./node_modules/pdfjs-dist/${directory}/`, import.meta.url))
-    return readdirSync(root).map(name => ({ name: `pdfjs/${directory}/${name}`, source: readFileSync(`${root}/${name}`) }))
-  })
+  const dirs = ['cmaps', 'standard_fonts', 'wasm'] as const
+  let assetPaths: Map<string, string> | null = null
+  const getAssetPaths = (): Map<string, string> => {
+    if (assetPaths) return assetPaths
+    const map = new Map<string, string>()
+    for (const directory of dirs) {
+      const root = fileURLToPath(new URL(`./node_modules/pdfjs-dist/${directory}/`, import.meta.url))
+      for (const name of readdirSync(root)) {
+        // PDF scripting is disabled. Keep the image decoder fallbacks and licenses.
+        if (/^quickjs-eval\./i.test(name)) continue
+        map.set(`pdfjs/${directory}/${name}`, `${root}${name}`)
+      }
+    }
+    assetPaths = map
+    return map
+  }
   return {
     name: 'pdf-assets',
     configureServer(server) {
       server.middlewares.use((request, response, next) => {
-        const asset = assets.find(asset => `/${asset.name}` === request.url?.split('?')[0])
-        if (!asset) return next()
-        response.setHeader('Content-Type', asset.name.endsWith('.wasm') ? 'application/wasm' : asset.name.endsWith('.js') ? 'application/javascript' : 'application/octet-stream')
-        response.end(asset.source)
+        const cleanPath = request.url?.split('?')[0]?.replace(/^\//, '')
+        if (!cleanPath) return next()
+        const diskPath = getAssetPaths().get(cleanPath)
+        if (!diskPath) return next()
+        response.setHeader(
+          'Content-Type',
+          cleanPath.endsWith('.wasm')
+            ? 'application/wasm'
+            : cleanPath.endsWith('.js')
+              ? 'application/javascript'
+              : 'application/octet-stream',
+        )
+        response.end(readFileSync(diskPath))
       })
     },
-    generateBundle() { for (const asset of assets) this.emitFile({ type: 'asset', fileName: asset.name, source: asset.source }) },
+    generateBundle() {
+      for (const [name, diskPath] of getAssetPaths().entries()) {
+        this.emitFile({ type: 'asset', fileName: name, source: readFileSync(diskPath) })
+      }
+    },
   }
 }
 
@@ -60,6 +85,24 @@ export default defineConfig({
     __APP_VERSION__: JSON.stringify(pkgVersion),
   },
   plugins: [react(), tailwindcss(), pdfAssets(), offlineShell()],
+  worker: {
+    format: 'es',
+  },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules/react/') || id.includes('node_modules/react-dom/') || id.includes('node_modules/scheduler/')) {
+            return 'react-vendor'
+          }
+          if (id.includes('node_modules/@crackrammer/prism-design-react/')) {
+            return 'prism-ui'
+          }
+          return undefined
+        },
+      },
+    },
+  },
 
   // Vite options tailored for Tauri development
   clearScreen: false,

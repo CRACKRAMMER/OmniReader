@@ -1,6 +1,13 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { providerRegistry } from '../../providers/registry.ts';
 import type { BookFormat, RemoteSourceRef } from '../../types/index.ts';
+import {
+    evictLocalCoverUrlByKey,
+    localCoverUrlCache,
+    releaseLocalCoverUrl,
+    resolveLocalCoverUrl,
+    retainLocalCoverUrl,
+} from './coverUrlCache.ts';
 
 const PAPER_PALETTES = [
     { bg: '#2f5a4c', spine: '#203f35', ink: '#f4efe4' },
@@ -26,6 +33,7 @@ export function BookCover({
     author,
     format,
     localCoverBlob,
+    hasLocalCover,
     hasRemoteCover,
     updatedAt,
     compact = false,
@@ -37,6 +45,7 @@ export function BookCover({
     author?: string;
     format: BookFormat;
     localCoverBlob?: Blob;
+    hasLocalCover?: boolean;
     hasRemoteCover?: boolean;
     updatedAt?: number;
     compact?: boolean;
@@ -44,33 +53,49 @@ export function BookCover({
 }) {
     const remoteSourceId = remoteRef?.sourceId;
     const remoteBookId = remoteRef?.remoteId;
+    const isLocalSource = Boolean(localCoverBlob || hasLocalCover);
     const cacheKey = localCoverBlob
         ? `blob:${id}:${localCoverBlob.size}:${updatedAt ?? 0}`
-        : hasRemoteCover && remoteSourceId && remoteBookId
-          ? `remote:${remoteSourceId}:${remoteBookId}:${updatedAt ?? 0}`
-          : '';
+        : hasLocalCover
+          ? `idb:${id}:${updatedAt ?? 0}`
+          : hasRemoteCover && remoteSourceId && remoteBookId
+            ? `remote:${remoteSourceId}:${remoteBookId}:${updatedAt ?? 0}`
+            : '';
 
-    const [loaded, setLoaded] = useState<{ key: string; url: string | null }>({
-        key: '',
-        url: null,
-    });
+    const immediateCached = isLocalSource && cacheKey ? (localCoverUrlCache.get(cacheKey) ?? null) : null;
+    const [loaded, setLoaded] = useState<{ key: string; url: string | null }>(() => ({
+        key: immediateCached ? cacheKey : '',
+        url: immediateCached,
+    }));
+    const [retryKey, setRetryKey] = useState('');
+    const retrying = retryKey === cacheKey;
+    const remoteProvider = remoteSourceId ? providerRegistry.get(remoteSourceId) : undefined;
+    const [failedKey, setFailedKey] = useState<string>('');
 
     useEffect(() => {
         if (!cacheKey) return;
         let cancelled = false;
-        let createdBlobUrl: string | null = null;
+        let retainedLocalKey = '';
 
-        if (localCoverBlob) {
-            createdBlobUrl = URL.createObjectURL(localCoverBlob);
-            const url = createdBlobUrl;
-            queueMicrotask(() => {
-                if (!cancelled) {
-                    setLoaded({ key: cacheKey, url });
-                }
-            });
+        if (isLocalSource) {
+            retainLocalCoverUrl(cacheKey);
+            retainedLocalKey = cacheKey;
+            const hit = localCoverUrlCache.get(cacheKey);
+            if (hit) {
+                queueMicrotask(() => {
+                    if (!cancelled) setLoaded({ key: cacheKey, url: hit });
+                });
+            } else {
+                void resolveLocalCoverUrl(cacheKey, id, localCoverBlob).then(url => {
+                    if (!cancelled) {
+                        setLoaded({ key: cacheKey, url });
+                    }
+                });
+            }
         } else if (hasRemoteCover && remoteSourceId && remoteBookId) {
-            const provider = providerRegistry.get(remoteSourceId);
+            const provider = remoteProvider;
             if (provider) {
+                provider.retainCover?.(remoteBookId);
                 void provider.loadCoverObjectUrl(remoteBookId, updatedAt ?? 0).then(url => {
                     if (!cancelled) {
                         setLoaded({ key: cacheKey, url });
@@ -81,13 +106,43 @@ export function BookCover({
 
         return () => {
             cancelled = true;
-            if (createdBlobUrl) {
-                URL.revokeObjectURL(createdBlobUrl);
+            if (retainedLocalKey) {
+                releaseLocalCoverUrl(retainedLocalKey);
             }
+            if (!isLocalSource && remoteBookId) remoteProvider?.releaseCover?.(remoteBookId);
         };
-    }, [cacheKey, localCoverBlob, hasRemoteCover, remoteSourceId, remoteBookId, updatedAt]);
+    }, [
+        cacheKey,
+        id,
+        isLocalSource,
+        localCoverBlob,
+        hasRemoteCover,
+        remoteSourceId,
+        remoteBookId,
+        updatedAt,
+        remoteProvider,
+        retrying,
+    ]);
 
-    const activeUrl = loaded.key === cacheKey ? loaded.url : null;
+    const handleImageError = useCallback(() => {
+        if (!cacheKey) return;
+        if (isLocalSource) {
+            evictLocalCoverUrlByKey(cacheKey);
+        } else if (remoteSourceId && remoteBookId) {
+            remoteProvider?.evictCover?.(remoteBookId);
+        }
+        setLoaded({ key: cacheKey, url: null });
+        if (!retrying) {
+            setRetryKey(cacheKey);
+        } else {
+            setFailedKey(cacheKey);
+        }
+    }, [cacheKey, isLocalSource, remoteSourceId, remoteBookId, remoteProvider, retrying]);
+
+    const activeUrl =
+        failedKey === cacheKey
+            ? null
+            : immediateCached ?? (loaded.key === cacheKey ? loaded.url : null);
     const palette = pickPalette(id);
 
     if (activeUrl) {
@@ -98,8 +153,10 @@ export function BookCover({
                 <img
                     src={activeUrl}
                     alt={title}
+                    onError={handleImageError}
                     className="w-full h-full object-cover"
                     loading="lazy"
+                    decoding="async"
                 />
                 <span
                     className={`absolute rounded-md bg-black/55 font-semibold uppercase tracking-wide text-white backdrop-blur-xs ${

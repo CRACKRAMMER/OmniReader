@@ -1,4 +1,4 @@
-import { Checkbox, Slider } from '@crackrammer/prism-design-react';
+import { Slider, Switch } from '@crackrammer/prism-design-react';
 import { useRef } from 'react';
 import { useI18n, type I18nKey } from '../../i18n/index.ts';
 import type {
@@ -130,13 +130,12 @@ export function ReaderDisplaySettingsPanel({
                     <span className="text-xs font-semibold text-[var(--text-primary)]">
                         {title}
                     </span>
-                    <Checkbox
-                        nativeAppearance
+                    <Switch
                         wrapLabel={false}
                         checked={cfg.enabled}
                         data-testid={`toggle-${prefix}-info-bar`}
                         onChange={e => patchBar(which, { enabled: e.target.checked })}
-                        className="accent-[var(--accent)] shrink-0 w-4 h-4 cursor-pointer"
+                        className="shrink-0"
                     />
                 </label>
 
@@ -188,13 +187,12 @@ export function ReaderDisplaySettingsPanel({
                         })}
                     </div>
                 </div>
-                <Checkbox
-                    nativeAppearance
+                <Switch
                     wrapLabel={false}
                     checked={tapZonesEnabled}
                     data-testid="toggle-tap-zones"
                     onChange={e => onUpdate({ tapZonesEnabled: e.target.checked })}
-                    className="mt-0.5 accent-[var(--accent)] shrink-0 w-4 h-4 cursor-pointer"
+                    className="mt-0.5 shrink-0"
                 />
             </label>
 
@@ -390,13 +388,12 @@ export function ReaderDisplaySettingsPanel({
                                 {t('reader.tocAutoCloseHint')}
                             </div>
                         </div>
-                        <Checkbox
-                            nativeAppearance
+                        <Switch
                             wrapLabel={false}
                             checked={preferences.tocAutoClose !== false}
                             data-testid="toggle-toc-auto-close"
                             onChange={e => onUpdate({ tocAutoClose: e.target.checked })}
-                            className="mt-0.5 accent-[var(--accent)] shrink-0 w-4 h-4 cursor-pointer"
+                            className="mt-0.5 shrink-0"
                         />
                     </label>
                     <div className="flex flex-col gap-1 pt-1 border-t border-[var(--border-subtle)]/60">

@@ -1,6 +1,6 @@
 [package]
 name = "omnireader"
-version = "2.1.4"
+version = "2.2.0"
 description = "OmniReader cross-platform e-book reader"
 license = "MIT"
 authors = ["OmniReader Contributors"]
@@ -25,6 +25,4 @@ tokio = { version = "1", features = ["net", "io-util", "time", "rt", "sync", "ma
 url = "2"
 base64 = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "gzip"] }
-
-[dev-dependencies]
 tempfile = "3"

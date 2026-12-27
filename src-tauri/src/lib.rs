@@ -1,5 +1,6 @@
 mod commands;
 
+use std::sync::Arc;
 use tauri::Manager;
 use tauri_plugin_opener::OpenerExt;
 
@@ -64,7 +65,7 @@ pub fn run() {
             };
             #[cfg(not(target_os = "android"))]
             let directory = base_dir;
-            app.manage(credentials::CredentialsStore::new(directory)?);
+            app.manage(Arc::new(credentials::CredentialsStore::new(directory)?));
             app.manage(oauth_loopback::OAuthLoopbackState::default());
 
             Ok(())

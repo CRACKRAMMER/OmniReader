@@ -34,7 +34,10 @@ import {
     captureScrollBlockAnchor,
     scrollElementToBlock,
     type ReadingAnchor,
+    locatorBlockIndex,
+    locatorBlockOffset,
 } from '../../utils/readingAnchor.ts';
+import { markdownBody } from '../../utils/markdownBlocks.ts';
 import { parseHttpUrl } from '../../utils/urlSafety.ts';
 import { createRehypeVerticalNumbersPlugin } from '../../utils/verticalTypography.ts';
 import {
@@ -44,15 +47,57 @@ import {
 } from './PaginatedViewport.tsx';
 import type { ReaderPageMetrics, RendererHandle } from './TxtRenderer.tsx';
 
+import type { Components } from 'react-markdown';
+import type { PluggableList } from 'unified';
+
+const REMARK_PLUGINS: PluggableList = [remarkGfm];
+
+const MD_COMPONENTS: Components = {
+    a: ({ href, children, ...props }) => {
+        if (typeof href === 'string' && href.startsWith('#')) {
+            return (
+                <a href={href} {...props}>
+                    {children}
+                </a>
+            );
+        }
+        const safe = parseHttpUrl(href);
+        if (!safe) {
+            return <span>{children}</span>;
+        }
+        const safeHref = safe.toString();
+        return (
+            <a
+                {...props}
+                href={safeHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={e => {
+                    e.stopPropagation();
+                    if (isTauriRuntime()) {
+                        e.preventDefault();
+                        void import('@tauri-apps/api/core')
+                            .then(({ invoke }) => invoke('open_external_url', { url: safeHref }))
+                            .catch(() => {});
+                    }
+                }}
+            >
+                {children}
+            </a>
+        );
+    },
+};
+
 export const MdRenderer = forwardRef<
     RendererHandle,
     {
         markdown: string;
         currentLocator: ReadingLocator | null;
-        navigationCommand: { nonce: number; locator: ReadingLocator } | null;
+        navigationCommand: { nonce: number; locator: ReadingLocator; explicitBlock?: boolean } | null;
         annotations: AnnotationRecord[];
         preferences: ReaderPreferences;
         onProgressChange: (locator: ReadingLocator) => void;
+        onLinkNav: (locator: ReadingLocator) => void;
         onPageMetricsChange?: (metrics: ReaderPageMetrics | null) => void;
         onTextSelection: (selection: SelectionResolution | null) => void;
         onClickAnnotation: (annotationId: string) => void;
@@ -67,6 +112,7 @@ export const MdRenderer = forwardRef<
         annotations,
         preferences,
         onProgressChange,
+        onLinkNav,
         onPageMetricsChange,
         onTextSelection,
         onClickAnnotation,
@@ -75,20 +121,23 @@ export const MdRenderer = forwardRef<
     },
     ref,
 ) {
-    const initialAnchor = currentLocator?.snippet?.startsWith('#')
-        ? currentLocator.snippet.slice(1)
-        : undefined;
+    // Progress snippets identify the nearest heading for the TOC. Only an
+    // explicit navigation request should seek to that heading on mount.
+    const initialAnchor = navigationCommand?.explicitBlock === false &&
+        currentLocator?.snippet?.startsWith('#md-toc-') ? currentLocator.snippet.slice(1) : undefined;
     const [seekState, setSeekState] = useState<{
         nonce: number;
         fraction?: number;
         blockIndex?: number;
         blockOffsetRatio?: number;
+        explicitBlock?: boolean;
         anchor?: string;
     }>({
         nonce: navigationCommand?.nonce ?? 0,
-        blockIndex: currentLocator?.blockIndex,
-        blockOffsetRatio: 0,
-        fraction: currentLocator?.blockProgress,
+        blockIndex: locatorBlockIndex(currentLocator, navigationCommand?.explicitBlock),
+        blockOffsetRatio: locatorBlockOffset(currentLocator),
+        explicitBlock: navigationCommand?.explicitBlock,
+        fraction: currentLocator?.percentage,
         anchor: initialAnchor,
     });
 
@@ -101,7 +150,7 @@ export const MdRenderer = forwardRef<
     const liveAnchorRef = useRef<ReadingAnchor>({
         chapterIndex: 0,
         blockIndex: currentLocator?.blockIndex ?? 0,
-        blockOffsetRatio: 0,
+        blockOffsetRatio: locatorBlockOffset(currentLocator),
         chapterFraction: currentLocator?.blockProgress ?? currentLocator?.percentage ?? 0,
         anchor: initialAnchor,
     });
@@ -148,6 +197,29 @@ export const MdRenderer = forwardRef<
         () => createRehypeVerticalNumbersPlugin(isVerticalRtl),
         [isVerticalRtl],
     );
+    const rehypePlugins = useMemo<PluggableList>(
+        () => [
+            rehypeRaw,
+            [rehypeSanitize, MD_SANITIZE_SCHEMA],
+            rehypeScriptPlugin,
+            rehypeHighlight,
+            rehypeVerticalNumbersPlugin,
+        ],
+        [rehypeScriptPlugin, rehypeVerticalNumbersPlugin],
+    );
+    const { body, firstBlock } = useMemo(() => markdownBody(markdown), [markdown]);
+    const renderedMarkdown = useMemo(
+        () => (
+            <ReactMarkdown
+                remarkPlugins={REMARK_PLUGINS}
+                rehypePlugins={rehypePlugins}
+                components={MD_COMPONENTS}
+            >
+                {body}
+            </ReactMarkdown>
+        ),
+        [body, rehypePlugins],
+    );
     const scopedCss = useMemo(() => scopeReaderCss(preferences.customCss), [preferences.customCss]);
     const safeFontFamily = useMemo(
         () => sanitizeFontFamily(preferences.fontFamily),
@@ -157,7 +229,7 @@ export const MdRenderer = forwardRef<
     const tagBlockStructure = useCallback(() => {
         const root = proseRef.current;
         if (!root) return;
-        let blockIdx = 0;
+        let blockIdx = firstBlock;
         let headingIdx = 0;
         for (const child of Array.from(root.children)) {
             if (child instanceof HTMLElement) {
@@ -169,7 +241,7 @@ export const MdRenderer = forwardRef<
                 }
             }
         }
-    }, []);
+    }, [firstBlock]);
 
     // Tag block indices + apply highlights independently from scroll seeking
     // (creating/editing highlights in scroll mode must NEVER reset scroll position!)
@@ -231,26 +303,34 @@ export const MdRenderer = forwardRef<
         if (!navigationCommand || navigationCommand.nonce === lastNavNonce.current) return;
         lastNavNonce.current = navigationCommand.nonce;
         const nonce = navigationCommand.nonce;
-        const blockIdx = navigationCommand.locator.blockIndex;
+        const blockIdx = locatorBlockIndex(navigationCommand.locator, navigationCommand.explicitBlock);
         const pct = navigationCommand.locator.percentage;
         const rawSnippet = navigationCommand.locator.snippet;
-        const anchor = rawSnippet?.startsWith('#') ? rawSnippet.slice(1) : undefined;
-        recentHeadingJumpRef.current = {
+        const anchor = navigationCommand.explicitBlock === false && rawSnippet?.startsWith('#md-toc-')
+            ? rawSnippet.slice(1) : undefined;
+        recentHeadingJumpRef.current = anchor ? {
             anchor,
             title: navigationCommand.locator.chapterTitle,
             blockIndex: blockIdx,
             at: Date.now(),
-        };
+        } : null;
         liveAnchorRef.current = {
             chapterIndex: 0,
             blockIndex: blockIdx ?? 0,
-            blockOffsetRatio: 0,
+            blockOffsetRatio: locatorBlockOffset(navigationCommand.locator),
             chapterFraction: pct ?? 0,
             anchor,
         };
 
         queueMicrotask(() => {
-            setSeekState({ nonce, blockIndex: blockIdx, blockOffsetRatio: 0, fraction: pct, anchor });
+            setSeekState({
+                nonce,
+                blockIndex: blockIdx,
+                blockOffsetRatio: locatorBlockOffset(navigationCommand.locator),
+                explicitBlock: navigationCommand.explicitBlock,
+                fraction: pct,
+                anchor,
+            });
         });
     }, [navigationCommand]);
 
@@ -304,7 +384,9 @@ export const MdRenderer = forwardRef<
             }
             const hasBlockTarget =
                 seekState.blockIndex !== undefined &&
-                (seekState.blockIndex > 0 || (seekState.blockOffsetRatio ?? 0) > 0.01);
+                (seekState.blockIndex > 0 ||
+                    Boolean(seekState.explicitBlock) ||
+                    (seekState.blockOffsetRatio ?? 0) > 0);
             if (hasBlockTarget) {
                 const target = prose.querySelector<HTMLElement>(
                     `[data-block-index="${seekState.blockIndex}"]`,
@@ -434,7 +516,8 @@ export const MdRenderer = forwardRef<
             if (recent && Date.now() - recent.at < 450) {
                 onProgressChange({
                     chapterIndex: 0,
-                    blockIndex: recent.blockIndex ?? anchor.blockIndex,
+                    blockIndex: anchor.blockIndex,
+                    blockOffsetRatio: anchor.blockOffsetRatio,
                     charOffset: 0,
                     blockProgress: pct,
                     percentage: pct,
@@ -447,6 +530,7 @@ export const MdRenderer = forwardRef<
             onProgressChange({
                 chapterIndex: 0,
                 blockIndex: anchor.blockIndex,
+                blockOffsetRatio: anchor.blockOffsetRatio,
                 charOffset: 0,
                 blockProgress: pct,
                 percentage: pct,
@@ -501,6 +585,7 @@ export const MdRenderer = forwardRef<
             onProgressChange({
                 chapterIndex: 0,
                 blockIndex: info.blockIndex,
+                blockOffsetRatio: info.blockOffsetRatio,
                 charOffset: 0,
                 blockProgress: info.fraction,
                 percentage: info.fraction,
@@ -562,6 +647,35 @@ export const MdRenderer = forwardRef<
     );
 
     const handleContainerClick = (e: React.MouseEvent<HTMLDivElement>) => {
+        const link = (e.target as HTMLElement)?.closest<HTMLAnchorElement>('a[href^="#"]');
+        if (link) {
+            e.preventDefault();
+            e.stopPropagation();
+            const root = proseRef.current;
+            if (!root) return;
+            let fragment: string;
+            try {
+                fragment = decodeURIComponent((link.getAttribute('href') ?? '').slice(1));
+            } catch {
+                return;
+            }
+            const safe = CSS.escape(fragment);
+            const target = fragment
+                ? root.querySelector<HTMLElement>(`[id="${safe}"], [id="user-content-${safe}"], [data-md-toc-id="${safe}"]`) ??
+                    Array.from(root.querySelectorAll<HTMLElement>('h1,h2,h3,h4,h5,h6')).find(heading =>
+                        heading.textContent?.trim().toLowerCase().replace(/\s+/g, '-') === fragment.toLowerCase())
+                : root.firstElementChild;
+            const block = target?.closest<HTMLElement>('[data-block-index]');
+            if (!block) return;
+            const blockIndex = Number(block.dataset.blockIndex);
+            const fraction = blockIndex / Math.max(1, root.children.length);
+            onLinkNav({
+                chapterIndex: 0, blockIndex, charOffset: 0, blockProgress: fraction,
+                percentage: fraction, chapterTitle: block.textContent?.slice(0, 120),
+                snippet: block.dataset.mdTocId ? `#${block.dataset.mdTocId}` : undefined,
+            });
+            return;
+        }
         if (Date.now() - lastLongPressAtRef.current < 450) return;
         const img = (e.target as HTMLElement)?.closest<HTMLImageElement>('img');
         if (img && img.src && onImageClick) {
@@ -676,55 +790,7 @@ export const MdRenderer = forwardRef<
                 transformOrigin: 'top center',
             }}
         >
-            <ReactMarkdown
-                remarkPlugins={[remarkGfm]}
-                rehypePlugins={[
-                    rehypeRaw,
-                    [rehypeSanitize, MD_SANITIZE_SCHEMA],
-                    rehypeScriptPlugin,
-                    rehypeHighlight,
-                    rehypeVerticalNumbersPlugin,
-                ]}
-                components={{
-                    a: ({ href, children, ...props }) => {
-                        if (typeof href === 'string' && href.startsWith('#')) {
-                            return (
-                                <a href={href} {...props}>
-                                    {children}
-                                </a>
-                            );
-                        }
-                        const safe = parseHttpUrl(href);
-                        if (!safe) {
-                            return <span>{children}</span>;
-                        }
-                        const safeHref = safe.toString();
-                        return (
-                            <a
-                                {...props}
-                                href={safeHref}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                onClick={e => {
-                                    e.stopPropagation();
-                                    if (isTauriRuntime()) {
-                                        e.preventDefault();
-                                        void import('@tauri-apps/api/core')
-                                            .then(({ invoke }) =>
-                                                invoke('open_external_url', { url: safeHref }),
-                                            )
-                                            .catch(() => {});
-                                    }
-                                }}
-                            >
-                                {children}
-                            </a>
-                        );
-                    },
-                }}
-            >
-                {markdown}
-            </ReactMarkdown>
+            {renderedMarkdown}
         </div>
     );
 
@@ -753,6 +819,7 @@ export const MdRenderer = forwardRef<
                             seekFraction={seekState.fraction}
                             seekBlockIndex={seekState.blockIndex}
                             seekBlockOffsetRatio={seekState.blockOffsetRatio}
+                            seekExplicitBlock={seekState.explicitBlock}
                             seekAnchor={seekState.anchor}
                             seekNonce={seekState.nonce}
                             onPageInfoChange={handlePageInfoChange}

@@ -1,15 +1,16 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 const CREDENTIALS_FILENAME: &str = "source_credentials_v1.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SourceCredentialEntry {
     pub source_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<String>,
     pub base_url: String,
     pub auth_type: String,
     pub access_token: String,
@@ -62,8 +63,13 @@ impl CredentialsStore {
 
     fn read_locked(&self) -> Result<CredentialsFile, String> {
         let path = self.directory.join(CREDENTIALS_FILENAME);
-        if !path.exists() {
-            return Ok(CredentialsFile::default());
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_file() => return Err("Invalid credentials file".into()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(CredentialsFile::default())
+            }
+            Err(err) => return Err(format!("Cannot inspect credentials file: {err}")),
+            _ => {}
         }
         let raw =
             fs::read_to_string(&path).map_err(|e| format!("Cannot read credentials file: {e}"))?;
@@ -79,18 +85,8 @@ impl CredentialsStore {
         let payload = serde_json::to_vec_pretty(data)
             .map_err(|e| format!("Cannot serialize credentials: {e}"))?;
         let target = self.directory.join(CREDENTIALS_FILENAME);
-        let temp = self.directory.join(format!(
-            ".{CREDENTIALS_FILENAME}.tmp.{}",
-            std::process::id()
-        ));
-
-        if write_private_file(&temp, &payload).is_ok() {
-            if fs::rename(&temp, &target).is_ok() {
-                return Ok(());
-            }
-            let _ = fs::remove_file(&temp);
-        }
-        write_private_file(&target, &payload)
+        super::atomic_write_private(&target, &payload)
+            .map_err(|err| format!("Cannot persist credentials: {err}"))
     }
 
     pub fn snapshot(&self) -> Result<SourceCredentialsSnapshot, String> {
@@ -180,59 +176,48 @@ fn enforce_private_dir_mode(dir: &Path) {
     let _ = dir;
 }
 
-fn write_private_file(path: &Path, payload: &[u8]) -> Result<(), String> {
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(path)
-        .map_err(|e| format!("Cannot create temporary credentials file: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
-    file.write_all(payload)
-        .map_err(|e| format!("Cannot write credentials: {e}"))?;
-    file.sync_all()
-        .map_err(|e| format!("Cannot sync credentials to disk: {e}"))?;
-    Ok(())
-}
-
 #[tauri::command]
-pub fn get_source_credentials(
-    store: tauri::State<'_, CredentialsStore>,
+pub async fn get_source_credentials(
+    store: tauri::State<'_, Arc<CredentialsStore>>,
 ) -> Result<SourceCredentialsSnapshot, String> {
-    store.snapshot()
+    let store = Arc::clone(store.inner());
+    tauri::async_runtime::spawn_blocking(move || store.snapshot())
+        .await
+        .map_err(|e| format!("Credential store task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn save_source_credential(
-    store: tauri::State<'_, CredentialsStore>,
+pub async fn save_source_credential(
+    store: tauri::State<'_, Arc<CredentialsStore>>,
     entry: SourceCredentialEntry,
     set_active_sync: Option<bool>,
 ) -> Result<SourceCredentialsSnapshot, String> {
-    store.save(entry, set_active_sync)
+    let store = Arc::clone(store.inner());
+    tauri::async_runtime::spawn_blocking(move || store.save(entry, set_active_sync))
+        .await
+        .map_err(|e| format!("Credential store task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn remove_source_credential(
-    store: tauri::State<'_, CredentialsStore>,
+pub async fn remove_source_credential(
+    store: tauri::State<'_, Arc<CredentialsStore>>,
     source_id: String,
 ) -> Result<SourceCredentialsSnapshot, String> {
-    store.remove(&source_id)
+    let store = Arc::clone(store.inner());
+    tauri::async_runtime::spawn_blocking(move || store.remove(&source_id))
+        .await
+        .map_err(|e| format!("Credential store task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn set_active_sync_source(
-    store: tauri::State<'_, CredentialsStore>,
+pub async fn set_active_sync_source(
+    store: tauri::State<'_, Arc<CredentialsStore>>,
     source_id: Option<String>,
 ) -> Result<SourceCredentialsSnapshot, String> {
-    store.set_active_sync(source_id)
+    let store = Arc::clone(store.inner());
+    tauri::async_runtime::spawn_blocking(move || store.set_active_sync(source_id))
+        .await
+        .map_err(|e| format!("Credential store task failed: {e}"))?
 }
 
 #[cfg(test)]
@@ -248,6 +233,7 @@ mod tests {
             .save(
                 SourceCredentialEntry {
                     source_id: "src_1".into(),
+                    connection_id: Some("connection-1".into()),
                     base_url: "https://vault.example.com/".into(),
                     auth_type: "oauth2_pkce".into(),
                     access_token: "cit_at_secret".into(),
@@ -264,6 +250,10 @@ mod tests {
             .unwrap();
         assert_eq!(snap.active_sync_source_id.as_deref(), Some("src_1"));
         assert_eq!(snap.credentials.len(), 1);
+        assert_eq!(
+            snap.credentials[0].connection_id.as_deref(),
+            Some("connection-1")
+        );
         assert_eq!(snap.credentials[0].base_url, "https://vault.example.com");
 
         let json_val = serde_json::to_value(&snap).unwrap();

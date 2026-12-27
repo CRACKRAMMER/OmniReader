@@ -183,6 +183,8 @@ export function useChineseScriptConverter(mode: TextScriptMode): {
             if (!cancelled) {
                 setRevision(r => r + 1);
             }
+        }).catch(() => {
+            // Leave the original text readable if an offline dictionary is missing.
         });
         return () => {
             cancelled = true;

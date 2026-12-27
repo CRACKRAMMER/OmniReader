@@ -1,6 +1,15 @@
 import { Button as IconButton, Form, Input } from '@crackrammer/prism-design-react';
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
+import {
+    useEffect,
+    useMemo,
+    useRef,
+    useState,
+    type DragEvent,
+    type FormEvent,
+    type ReactNode,
+} from 'react';
 import { useI18n } from '../../i18n/index.ts';
+import { providerRegistry } from '../../providers/registry.ts';
 import { isAndroidRuntime, isTauriRuntime } from '../../providers/runtime.ts';
 import { useStore } from '../../stores/createStore.ts';
 import {
@@ -71,11 +80,8 @@ export function AppShell({
     );
 
     const defaultUploadSourceId = useMemo(() => {
-        if (
-            importPreset?.sourceId &&
-            writableSources.some(s => s.id === importPreset.sourceId)
-        ) {
-            return importPreset.sourceId;
+        if (importPreset?.sourceId) {
+            return writableSources.some(s => s.id === importPreset.sourceId) ? importPreset.sourceId : '';
         }
         if (
             sync.activeSyncSourceId &&
@@ -87,28 +93,51 @@ export function AppShell({
     }, [importPreset?.sourceId, sync.activeSyncSourceId, writableSources]);
 
     const [urlInput, setUrlInput] = useState('');
-    const [selectedUploadSourceId, setSelectedUploadSourceId] = useState<string | null>(null);
+    const [uploadTarget, setUploadTarget] = useState<{ id: string; connectionId?: string } | null>(null);
     const [selectedUploadLibraryId, setSelectedUploadLibraryId] = useState<string | null>(null);
     const [uploadVisibility, setUploadVisibility] = useState<BookVisibility>('private');
     const [importing, setImporting] = useState(false);
+    const [importProgress, setImportProgress] = useState<{ done: number; total: number } | null>(
+        null,
+    );
+    const [globalDragging, setGlobalDragging] = useState(false);
+    const [modalDragging, setModalDragging] = useState(false);
+    const dragDepthRef = useRef(0);
+    const importLock = useRef(false);
 
-    const closeImport = () => {
-        setImportOpen(false);
-        setUploadVisibility('private');
-        setSelectedUploadSourceId(null);
-        setSelectedUploadLibraryId(null);
+    const beginImport = () => {
+        if (importLock.current) {
+            pushToast(t('import.busy'), 'info');
+            return false;
+        }
+        importLock.current = true;
+        setImporting(true);
+        return true;
     };
 
-    const effectiveUploadSourceId =
-        selectedUploadSourceId === null
-            ? defaultUploadSourceId
-            : selectedUploadSourceId === ''
-              ? ''
-              : writableSources.some(s => s.id === selectedUploadSourceId)
-                ? selectedUploadSourceId
-                : defaultUploadSourceId;
+    const endImport = () => {
+        importLock.current = false;
+        setImporting(false);
+        setImportProgress(null);
+    };
 
-    const selectedUploadSource = writableSources.find(s => s.id === effectiveUploadSourceId);
+    const closeImport = () => {
+        dragDepthRef.current = 0;
+        setGlobalDragging(false);
+        setImportOpen(false);
+        setUploadVisibility('private');
+        setUploadTarget(null);
+        setSelectedUploadLibraryId(null);
+        setModalDragging(false);
+    };
+
+    // Keep the actual destination shown when the dialog opens, even if sources refresh.
+    const targetFor = (id: string) => ({ id, connectionId: writableSources.find(s => s.id === id)?.connectionId });
+    if (importOpen && !uploadTarget) setUploadTarget(targetFor(defaultUploadSourceId));
+    const selectedUploadSource = writableSources.find(s =>
+        s.id === uploadTarget?.id && s.connectionId === uploadTarget.connectionId,
+    );
+    const effectiveUploadSourceId = selectedUploadSource?.id ?? '';
     const isSelectedMultiLib = Boolean(
         selectedUploadSource && isMultiLibrarySource(selectedUploadSource),
     );
@@ -121,23 +150,16 @@ export function AppShell({
     );
     const effectiveUploadLibraryId = useMemo(() => {
         if (!isSelectedMultiLib || writableLibraries.length === 0) return '';
-        if (
-            selectedUploadLibraryId &&
-            writableLibraries.some(l => l.id === selectedUploadLibraryId)
-        ) {
-            return selectedUploadLibraryId;
-        }
-        if (
-            importPreset?.libraryId &&
-            writableLibraries.some(l => l.id === importPreset.libraryId)
-        ) {
-            return importPreset.libraryId;
-        }
+        const chosen = selectedUploadLibraryId ?? (importPreset?.sourceId === effectiveUploadSourceId
+            ? importPreset.libraryId : null);
+        if (chosen) return writableLibraries.some(l => l.id === chosen) ? chosen : '';
         return writableLibraries[0]?.id ?? '';
-    }, [isSelectedMultiLib, writableLibraries, selectedUploadLibraryId, importPreset?.libraryId]);
+    }, [isSelectedMultiLib, writableLibraries, selectedUploadLibraryId, importPreset, effectiveUploadSourceId]);
     const selectedUploadLibrary =
         writableLibraries.find(l => l.id === effectiveUploadLibraryId) ?? null;
 
+    const uploadSourceId = isSelectedMultiLib && !effectiveUploadLibraryId ? null : effectiveUploadSourceId || null;
+    const uploadProvider = uploadSourceId ? providerRegistry.get(uploadSourceId) ?? null : null;
     const canUploadPublic = Boolean(
         !isSelectedMultiLib &&
             selectedUploadSource?.grantedCapabilities.includes('catalog.write.public'),
@@ -153,24 +175,107 @@ export function AppShell({
         void updateReaderPreferences({ theme: next });
     };
 
+    const importDroppedFiles = async (rawFiles: File[], useModalUploadTarget: boolean) => {
+        if (!rawFiles.length) return;
+        const supported = rawFiles.filter(f => /\.(txt|md|markdown|epub|pdf)$/i.test(f.name));
+        const unsupported = rawFiles.filter(f => !/\.(txt|md|markdown|epub|pdf)$/i.test(f.name));
+        if (supported.length === 0) {
+            pushToast(
+                t('import.unsupportedFiles', {
+                    names: unsupported.map(f => f.name).join(', '),
+                }),
+                'error',
+            );
+            return;
+        }
+        if (!beginImport()) return;
+        setImportProgress({ done: 0, total: supported.length });
+        try {
+            const imported = await importWebFiles(supported, {
+                uploadSourceId: useModalUploadTarget ? uploadSourceId : null,
+                uploadProvider: useModalUploadTarget ? uploadProvider : null,
+                libraryId:
+                    useModalUploadTarget && isSelectedMultiLib
+                        ? effectiveUploadLibraryId || null
+                        : null,
+                visibility: effectiveVisibility,
+                onUploadError: (msg: string) => pushToast(msg, 'error'),
+                onProgress: (done, total) => setImportProgress({ done, total }),
+                onDuplicateCount: count =>
+                    pushToast(t('import.duplicateNotice', { count }), 'info'),
+            });
+            pushToast(t('import.done', { count: imported.length }), 'success');
+            if (unsupported.length > 0) {
+                pushToast(
+                    t('import.unsupportedFiles', {
+                        names: unsupported.map(f => f.name).join(', '),
+                    }),
+                    'error',
+                );
+            }
+            if (useModalUploadTarget) {
+                closeImport();
+            }
+        } catch (err) {
+            pushToast(err instanceof Error ? err.message : 'Import failed', 'error');
+        } finally {
+            endImport();
+        }
+    };
+
+    const handleGlobalDragEnter = (e: DragEvent<HTMLDivElement>) => {
+        if (!e.dataTransfer.types.includes('Files')) return;
+        e.preventDefault();
+        if (importOpen || importLock.current) return;
+        dragDepthRef.current += 1;
+        setGlobalDragging(true);
+    };
+
+    const handleGlobalDragOver = (e: DragEvent<HTMLDivElement>) => {
+        if (!e.dataTransfer.types.includes('Files')) return;
+        e.preventDefault();
+        if (!globalDragging && !importOpen && !importLock.current) setGlobalDragging(true);
+    };
+
+    const handleGlobalDragLeave = (e: DragEvent<HTMLDivElement>) => {
+        if (!e.dataTransfer.types.includes('Files')) return;
+        dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+        if (dragDepthRef.current === 0) {
+            setGlobalDragging(false);
+        }
+    };
+
+    const handleGlobalDrop = (e: DragEvent<HTMLDivElement>) => {
+        e.preventDefault();
+        dragDepthRef.current = 0;
+        setGlobalDragging(false);
+        const files = Array.from(e.dataTransfer.files);
+        if (files.length > 0) {
+            void importDroppedFiles(files, importOpen);
+        }
+    };
+
     const handlePickFiles = async () => {
         const android = isAndroidRuntime();
         const useDesktopNativeDialog = isTauriRuntime() && !android;
         const uploadOptions = {
-            uploadSourceId: effectiveUploadSourceId || null,
+            uploadSourceId,
+            uploadProvider,
             libraryId: isSelectedMultiLib ? effectiveUploadLibraryId || null : null,
             visibility: effectiveVisibility,
             onUploadError: (msg: string) => pushToast(msg, 'error'),
+            onProgress: (done: number, total: number) => setImportProgress({ done, total }),
+            onDuplicateCount: (count: number) =>
+                pushToast(t('import.duplicateNotice', { count }), 'info'),
         };
 
         // Trigger the HTML file input synchronously inside the click gesture on Android/Web so
         // mobile WebViews never reject `input.click()` due to an expired user activation.
-        const webPickPromise = useDesktopNativeDialog
-            ? null
-            : chooseFiles(getBookFileAccept(android), true);
-
-        setImporting(true);
+        if (!beginImport()) return;
         try {
+            const webPickPromise = useDesktopNativeDialog
+                ? null
+                : chooseFiles(getBookFileAccept(android), true);
             if (useDesktopNativeDialog) {
                 let pickedPaths: string[] | null = null;
                 try {
@@ -225,17 +330,18 @@ export function AppShell({
         } catch (err) {
             pushToast(err instanceof Error ? err.message : 'Import failed', 'error');
         } finally {
-            setImporting(false);
+            endImport();
         }
     };
 
     const handleImportUrl = async (e: FormEvent) => {
         e.preventDefault();
-        if (!urlInput.trim()) return;
-        setImporting(true);
+        if (!urlInput.trim() || !beginImport()) return;
+        setImportProgress({ done: 0, total: 1 });
         try {
             await importUrlToLibrary(urlInput, {
-                uploadSourceId: effectiveUploadSourceId || null,
+                uploadSourceId,
+                uploadProvider,
                 libraryId: isSelectedMultiLib ? effectiveUploadLibraryId || null : null,
                 visibility: effectiveVisibility,
                 onUploadError: (msg: string) => pushToast(msg, 'error'),
@@ -246,7 +352,7 @@ export function AppShell({
         } catch (err) {
             pushToast(err instanceof Error ? err.message : 'URL import failed', 'error');
         } finally {
-            setImporting(false);
+            endImport();
         }
     };
 
@@ -288,7 +394,29 @@ export function AppShell({
     ];
 
     return (
-        <div className="min-h-screen flex flex-col md:flex-row bg-[var(--bg-canvas)] text-[var(--text-primary)]">
+        <div
+            className="min-h-screen flex flex-col md:flex-row bg-[var(--bg-canvas)] text-[var(--text-primary)] relative"
+            onDragEnter={handleGlobalDragEnter}
+            onDragOver={handleGlobalDragOver}
+            onDragLeave={handleGlobalDragLeave}
+            onDrop={handleGlobalDrop}
+        >
+            {globalDragging && !importOpen ? (
+                <div className="fixed inset-0 z-40 flex items-center justify-center bg-[var(--bg-overlay)] backdrop-blur-xs pointer-events-none">
+                    <div className="rounded-2xl bg-[var(--bg-surface)] border-2 border-dashed border-[var(--accent)] px-8 py-6 text-base font-medium text-[var(--text-primary)] shadow-[var(--shadow-float)]">
+                        {t('desk.dropHint')}
+                    </div>
+                </div>
+            ) : null}
+            {importing && importProgress && !importOpen ? (
+                <div
+                    role="status"
+                    data-testid="global-import-progress"
+                    className="fixed top-4 left-1/2 -translate-x-1/2 z-40 pointer-events-none rounded-full bg-[var(--bg-surface)] text-[var(--text-primary)] px-4 py-2 text-sm shadow-[var(--shadow-float)]"
+                >
+                    {t('import.progress', importProgress)}
+                </div>
+            ) : null}
             {/* Desktop Left Rail */}
             <aside className="hidden md:flex md:w-64 md:shrink-0 md:flex-col md:sticky md:top-0 md:h-screen bg-[var(--bg-surface)] border-r border-[var(--border-subtle)] p-4 justify-between">
                 <div className="flex flex-col gap-5 overflow-y-auto pr-0.5">
@@ -332,7 +460,7 @@ export function AppShell({
                         {t('nav.import')}
                     </Button>
 
-                    <nav className="flex flex-col gap-1" aria-label="Workspace">
+                    <nav className="flex flex-col gap-1" aria-label={t('app.brand')}>
                         {navItems.map(item => {
                             const active = activeTab === item.id;
                             return (
@@ -465,16 +593,63 @@ export function AppShell({
                         aria-label={t('typo.theme')}
                         className="p-2 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] cursor-pointer"
                     />
-                    <IconButton
-                        iconOnly
-                        icon={<IconSettings size={16} />}
-                        onClick={onOpenSettings}
-                        aria-label={t('nav.settings')}
-                        data-testid="mobile-settings-btn"
-                        className="p-2 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] cursor-pointer"
-                    />
+                    <div className="relative">
+                        <IconButton
+                            iconOnly
+                            icon={<IconSettings size={16} />}
+                            onClick={onOpenSettings}
+                            aria-label={t('nav.settings')}
+                            data-testid="mobile-settings-btn"
+                            className="p-2 rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] cursor-pointer"
+                        />
+                        {sync.syncing ? (
+                            <span
+                                aria-hidden="true"
+                                data-testid="mobile-sync-indicator"
+                                className="pointer-events-none absolute -top-0.5 -right-0.5 w-3.5 h-3.5 rounded-full bg-[var(--accent)] text-[var(--accent-fg)] flex items-center justify-center"
+                            >
+                                <IconSync size={9} className="animate-spin" />
+                            </span>
+                        ) : hasExpiredSource || sync.lastError ? (
+                            <span
+                                aria-hidden="true"
+                                data-testid="mobile-sync-indicator"
+                                className="pointer-events-none absolute top-0.5 right-0.5 w-2.5 h-2.5 rounded-full bg-[var(--danger)] ring-2 ring-[var(--bg-surface)]"
+                            />
+                        ) : hasConnectedSource ? (
+                            <span
+                                aria-hidden="true"
+                                data-testid="mobile-sync-indicator"
+                                className="pointer-events-none absolute top-0.5 right-0.5 w-2 h-2 rounded-full bg-[var(--success)] ring-2 ring-[var(--bg-surface)]"
+                            />
+                        ) : null}
+                    </div>
                 </div>
             </header>
+
+            {/* Mobile Upload Queue Strip */}
+            {uploadQueue.length > 0 ? (
+                <div
+                    data-testid="mobile-upload-queue"
+                    className="md:hidden px-4 py-2 bg-[var(--bg-elevated)] border-b border-[var(--border-subtle)] text-xs flex items-center justify-between gap-2"
+                >
+                    <div className="min-w-0 flex-1 truncate text-[var(--text-secondary)]">
+                        {uploadQueue.slice(-1).map(task => (
+                            <span key={task.id}>
+                                {t('import.uploading')} {task.filename}:{' '}
+                                {task.status === 'error' ? task.error : `${task.progress}%`}
+                            </span>
+                        ))}
+                    </div>
+                    <Button
+                        variant="plain"
+                        onClick={clearFinishedUploads}
+                        className="text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer shrink-0"
+                    >
+                        {t('common.clear')}
+                    </Button>
+                </div>
+            ) : null}
 
             {/* Main Workspace Content */}
             <main className="flex-1 min-w-0 px-4 sm:px-7 py-6 pb-24 md:pb-8 max-w-7xl w-full mx-auto">
@@ -483,7 +658,7 @@ export function AppShell({
 
             {/* Mobile Bottom Navigation */}
             <nav
-                aria-label="Mobile Navigation"
+                aria-label={t('app.brand')}
                 className={`md:hidden fixed bottom-0 inset-x-0 z-30 bg-[var(--bg-surface)]/95 backdrop-blur-sm border-t border-[var(--border-subtle)] pb-[var(--safe-bottom)] grid ${
                     navItems.length === 5 ? 'grid-cols-5' : 'grid-cols-4'
                 }`}
@@ -524,7 +699,7 @@ export function AppShell({
                                 <Select
                                     value={effectiveUploadSourceId}
                                     onChange={val => {
-                                        setSelectedUploadSourceId(val);
+                                        setUploadTarget(targetFor(val));
                                         setUploadVisibility('private');
                                         setSelectedUploadLibraryId(null);
                                     }}
@@ -619,7 +794,37 @@ export function AppShell({
                         </div>
                     ) : null}
 
-                    <div className="rounded-xl bg-[var(--bg-canvas)] border border-dashed border-[var(--border-strong)] p-5 text-center flex flex-col items-center gap-2.5">
+                    <div
+                        data-testid="import-dropzone"
+                        onDragEnter={e => e.stopPropagation()}
+                        onDragOver={e => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setModalDragging(true);
+                        }}
+                        onDragLeave={e => {
+                            e.stopPropagation();
+                            if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+                                setModalDragging(false);
+                            }
+                        }}
+                        onDrop={e => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setModalDragging(false);
+                            dragDepthRef.current = 0;
+                            setGlobalDragging(false);
+                            const files = Array.from(e.dataTransfer.files);
+                            if (files.length > 0) {
+                                void importDroppedFiles(files, true);
+                            }
+                        }}
+                        className={`rounded-xl bg-[var(--bg-canvas)] border border-dashed p-5 text-center flex flex-col items-center gap-2.5 transition-colors ${
+                            modalDragging
+                                ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                                : 'border-[var(--border-strong)]'
+                        }`}
+                    >
                         <Button
                             variant="primary"
                             onClick={() => void handlePickFiles()}
@@ -627,7 +832,9 @@ export function AppShell({
                             data-testid="import-choose-files-btn"
                         >
                             <IconPlus size={16} />
-                            {t('import.filesBtn')}
+                            {importing && importProgress
+                                ? t('import.progress', importProgress)
+                                : t('import.filesBtn')}
                         </Button>
                         <p className="text-xs text-[var(--text-muted)] m-0">
                             {t('import.filesHint')}
